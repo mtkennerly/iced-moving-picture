@@ -1,10 +1,13 @@
 //! Display a moving picture in your user interface
+#[cfg(any(feature = "async-fs", feature = "tokio"))]
+use std::path::Path;
 use std::{
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use iced_futures::futures::{AsyncRead, AsyncReadExt};
+#[cfg(any(feature = "async-fs", feature = "tokio"))]
 use iced_runtime::Task;
 use iced_widget::core::{
     border::Radius,
@@ -16,11 +19,6 @@ use iced_widget::core::{
     window, Clipboard, ContentFit, Element, Event, Layout, Length, Rectangle, Rotation, Shell,
     Size, Widget,
 };
-
-#[cfg(not(feature = "tokio"))]
-use iced_futures::futures::{AsyncRead, AsyncReadExt};
-#[cfg(feature = "tokio")]
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::decode::Frame;
 
@@ -75,23 +73,23 @@ pub struct Frames {
 
 impl Frames {
     /// Load [`Frames`] from the supplied path
+    #[cfg(any(feature = "async-fs", feature = "tokio"))]
     pub fn load_from_path(path: impl AsRef<Path>) -> Task<Result<Frames, Error>> {
-        #[cfg(feature = "tokio")]
-        use tokio::fs::File;
-        #[cfg(feature = "tokio")]
-        use tokio::io::BufReader;
-
-        #[cfg(not(feature = "tokio"))]
-        use async_fs::File;
-        #[cfg(not(feature = "tokio"))]
-        use iced_futures::futures::io::BufReader;
-
         let path = path.as_ref().to_path_buf();
 
         let f = async move {
-            let reader = BufReader::new(File::open(path).await?);
+            #[cfg(all(feature = "async-fs", feature = "tokio"))]
+            let bytes = if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::fs::read(path).await?
+            } else {
+                async_fs::read(path).await?
+            };
+            #[cfg(all(feature = "async-fs", not(feature = "tokio")))]
+            let bytes = async_fs::read(path).await?;
+            #[cfg(all(feature = "tokio", not(feature = "async-fs")))]
+            let bytes = tokio::fs::read(path).await?;
 
-            Self::from_reader(reader).await
+            Self::from_bytes(bytes)
         };
 
         Task::perform(f, std::convert::identity)
@@ -99,12 +97,8 @@ impl Frames {
 
     /// Decode [`Frames`] from the supplied async reader
     pub async fn from_reader<R: AsyncRead>(reader: R) -> Result<Self, Error> {
-        use iced_futures::futures::pin_mut;
-
-        pin_mut!(reader);
-
-        let mut bytes = vec![];
-
+        let mut reader = std::pin::pin!(reader);
+        let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
 
         Self::from_bytes(bytes)

@@ -3,6 +3,7 @@
 * Changed:
   * Removed `Kind` and `Frames::kind()` in favor of automatic format detection.
   * `Frames::from_bytes` now rejects static (single-frame) GIFs, matching the other formats.
+  * `Frames::from_reader` now always takes a `futures::AsyncRead`, making the `tokio` feature additive.
 * Added:
   * Support for animated WebP.
   * Support for animated JPEG XL (behind the `jxl` feature).
@@ -14,6 +15,8 @@
   * Frame redraw scheduling used the previous frame's delay instead of the new frame's delay.
   * Unpausing counted paused time as elapsed and skipped the current frame.
   * Non-positive or non-finite playback speeds caused invalid frame delays.
+  * Compiling with `--no-default-features` failed because `Frames::load_from_path` unconditionally depended on `async-fs`.
+  * Enabling both `async-fs` and `tokio` left `async-fs` unused.
 
 ## v0.3.1 (2026-11-15)
 
