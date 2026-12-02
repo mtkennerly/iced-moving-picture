@@ -47,6 +47,7 @@ enum Message {
 struct App {
     gif: Option<moving_picture::Frames>,
     apng: Option<moving_picture::Frames>,
+    webp: Option<moving_picture::Frames>,
     paused: bool,
     looping: bool,
     frame_index: usize,
@@ -59,6 +60,7 @@ impl Default for App {
         Self {
             gif: None,
             apng: None,
+            webp: None,
             paused: false,
             looping: true,
             frame_index: 0,
@@ -72,6 +74,8 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let gif = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/rust-lang-ferris.gif");
         let apng = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/3d2.png");
+        let webp =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/bouncing-beach-ball.webp");
 
         (
             App::default(),
@@ -79,6 +83,8 @@ impl App {
                 moving_picture::Frames::load_from_path(gif, moving_picture::Kind::Gif)
                     .map(Message::Loaded),
                 moving_picture::Frames::load_from_path(apng, moving_picture::Kind::Apng)
+                    .map(Message::Loaded),
+                moving_picture::Frames::load_from_path(webp, moving_picture::Kind::WebP)
                     .map(Message::Loaded),
             ]),
         )
@@ -98,6 +104,9 @@ impl App {
                         }
                         moving_picture::Kind::Gif => {
                             self.gif = Some(frames);
+                        }
+                        moving_picture::Kind::WebP => {
+                            self.webp = Some(frames);
                         }
                     }
                 }
@@ -123,6 +132,7 @@ impl App {
                 let frames = match self.kind {
                     moving_picture::Kind::Apng => self.apng.as_ref(),
                     moving_picture::Kind::Gif => self.gif.as_ref(),
+                    moving_picture::Kind::WebP => self.webp.as_ref(),
                 };
 
                 if let Some(frames) = frames {
@@ -136,6 +146,7 @@ impl App {
                 let frames = match kind {
                     moving_picture::Kind::Apng => self.apng.as_mut(),
                     moving_picture::Kind::Gif => self.gif.as_mut(),
+                    moving_picture::Kind::WebP => self.webp.as_mut(),
                 };
 
                 if let Some(frames) = frames {
@@ -151,6 +162,7 @@ impl App {
         let frames = match self.kind {
             moving_picture::Kind::Apng => self.apng.as_ref(),
             moving_picture::Kind::Gif => self.gif.as_ref(),
+            moving_picture::Kind::WebP => self.webp.as_ref(),
         };
 
         if let Some(frames) = frames {
@@ -167,7 +179,11 @@ impl App {
             column![
                 row![
                     pick_list(
-                        vec![moving_picture::Kind::Gif, moving_picture::Kind::Apng],
+                        vec![
+                            moving_picture::Kind::Gif,
+                            moving_picture::Kind::Apng,
+                            moving_picture::Kind::WebP,
+                        ],
                         Some(self.kind),
                         Message::Kind
                     ),

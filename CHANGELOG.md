@@ -1,3 +1,8 @@
+## Unreleased
+
+* Added:
+  * Support for animated WebP (`Kind::WebP`).
+
 ## v0.3.1 (2026-11-15)
 
 * Fixed:

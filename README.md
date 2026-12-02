@@ -8,6 +8,7 @@ Supported formats:
 
 * GIF
 * APNG
+* WebP
 
 [Sample code](example/src/main.rs) (run with: `cargo run -p example`)
 

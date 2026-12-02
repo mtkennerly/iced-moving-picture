@@ -18,7 +18,7 @@ use iced_widget::core::{
     Shell, Size, Vector, Widget,
 };
 use image::{
-    codecs::{gif, png},
+    codecs::{gif, png, webp},
     AnimationDecoder, ImageDecoder,
 };
 
@@ -43,6 +43,7 @@ pub enum Position {
 pub enum Kind {
     Apng,
     Gif,
+    WebP,
 }
 
 impl std::fmt::Display for Kind {
@@ -50,6 +51,7 @@ impl std::fmt::Display for Kind {
         let label = match self {
             Self::Apng => "APNG",
             Self::Gif => "GIF",
+            Self::WebP => "WebP",
         };
 
         label.fmt(f)
@@ -130,49 +132,63 @@ impl Frames {
 
     /// Decode [`Frames`] from the supplied bytes
     pub fn from_bytes(bytes: Vec<u8>, kind: Kind) -> Result<Self, Error> {
-        match kind {
+        let (total_bytes, frames) = match kind {
             Kind::Apng => {
                 let decoder = png::PngDecoder::new(io::Cursor::new(bytes))?;
-
                 let total_bytes = decoder.total_bytes();
-
                 let frames = decoder
                     .apng()?
                     .into_frames()
                     .map(|result| result.map(Frame::from))
                     .collect::<Result<Vec<_>, _>>()?;
 
-                let first = frames.first().cloned().unwrap();
-
-                Ok(Frames {
-                    total_bytes,
-                    first,
-                    frames,
-                    kind,
-                    pending_seek: Mutex::new(None),
-                })
+                (total_bytes, frames)
             }
             Kind::Gif => {
                 let decoder = gif::GifDecoder::new(io::Cursor::new(bytes))?;
-
                 let total_bytes = decoder.total_bytes();
-
                 let frames = decoder
                     .into_frames()
                     .map(|result| result.map(Frame::from))
                     .collect::<Result<Vec<_>, _>>()?;
 
-                let first = frames.first().cloned().unwrap();
-
-                Ok(Frames {
-                    total_bytes,
-                    first,
-                    frames,
-                    kind,
-                    pending_seek: Mutex::new(None),
-                })
+                (total_bytes, frames)
             }
-        }
+            Kind::WebP => {
+                let mut decoder = webp::WebPDecoder::new(io::Cursor::new(bytes))?;
+                if decoder.has_animation() {
+                    // `image-webp` defaults `background_color` to `None`, which skips clearing
+                    // frames with `dispose = background`. Match browser behavior by clearing to
+                    // transparent.
+                    decoder.set_background_color(image::Rgba([0, 0, 0, 0]))?;
+                }
+                let total_bytes = decoder.total_bytes();
+                let frames = decoder
+                    .into_frames()
+                    .map(|result| result.map(Frame::from))
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                (total_bytes, frames)
+            }
+        };
+
+        let Some(first) = frames.first().cloned() else {
+            return Err(
+                image::ImageError::Decoding(image::error::DecodingError::new(
+                    image::error::ImageFormatHint::Name(kind.to_string()),
+                    "Image contains no frames",
+                ))
+                .into(),
+            );
+        };
+
+        Ok(Frames {
+            total_bytes,
+            first,
+            frames,
+            kind,
+            pending_seek: Mutex::new(None),
+        })
     }
 
     /// Returns the type of image.
@@ -269,6 +285,7 @@ struct State {
     index: usize,
     current: Current,
     total_bytes: u64,
+    kind: Kind,
     ended: bool,
 }
 
@@ -421,6 +438,7 @@ where
             index: 0,
             current: self.frames.first.clone().into(),
             total_bytes: self.frames.total_bytes,
+            kind: self.frames.kind,
             ended: false,
         })
     }
@@ -430,12 +448,13 @@ where
 
         // Reset state if new Frames is used w/ same state tree.
         //
-        // Total bytes should be a good enough proxy for it changing.
-        if state.total_bytes != self.frames.total_bytes {
+        // Total bytes and kind should be a good enough proxy for it changing.
+        if state.total_bytes != self.frames.total_bytes || state.kind != self.frames.kind {
             *state = State {
                 index: 0,
                 current: self.frames.first.clone().into(),
                 total_bytes: self.frames.total_bytes,
+                kind: self.frames.kind,
                 ended: false,
             };
         }
@@ -607,5 +626,79 @@ where
 {
     fn from(w: MovingPicture<'a, Message>) -> Element<'a, Message, Theme, Renderer> {
         Element::new(w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn asset_bytes(name: &str) -> Vec<u8> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join(name);
+        std::fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn decode_apng() {
+        let frames = Frames::from_bytes(asset_bytes("3d2.png"), Kind::Apng).unwrap();
+
+        assert_eq!(frames.kind(), Kind::Apng);
+        assert_eq!(frames.len(), 80);
+        assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
+    }
+
+    #[test]
+    fn decode_gif() {
+        let frames = Frames::from_bytes(asset_bytes("rust-lang-ferris.gif"), Kind::Gif).unwrap();
+
+        assert_eq!(frames.kind(), Kind::Gif);
+        assert!(frames.len() > 1);
+        assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
+    }
+
+    #[test]
+    fn decode_webp() {
+        let frames =
+            Frames::from_bytes(asset_bytes("bouncing-beach-ball.webp"), Kind::WebP).unwrap();
+
+        assert_eq!(frames.kind(), Kind::WebP);
+        assert_eq!(frames.len(), 20);
+        assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
+
+        let alpha_at = |frame: &Frame, x: u32, y: u32| -> u8 {
+            match &frame.handle {
+                Handle::Rgba { width, pixels, .. } => pixels[((y * *width + x) * 4 + 3) as usize],
+                _ => panic!("expected RGBA frame handle"),
+            }
+        };
+
+        // Frame 0 draws the ball at (50, 50); by frame 10 it has bounced to the top (y < 39)
+        // after frame 9 (`dispose = background`, y = 2..99), so the lower region must be cleared.
+        assert!(alpha_at(&frames.frames[0], 50, 50) > 0);
+        for y in 40..99 {
+            for x in 30..69 {
+                assert_eq!(
+                    alpha_at(&frames.frames[10], x, y),
+                    0,
+                    "stale pixel left behind at ({x}, {y}) after WebP frame disposal"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn static_webp_returns_error() {
+        let mut bytes = Vec::new();
+        let encoder = webp::WebPEncoder::new_lossless(&mut bytes);
+        encoder
+            .encode(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let err = Frames::from_bytes(bytes, Kind::WebP).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
     }
 }
