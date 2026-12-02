@@ -946,11 +946,10 @@ mod tests {
         assert!(is_animated_path(asset_path("3d2.png")).unwrap());
         assert!(is_animated_path(asset_path("rust-lang-ferris.gif")).unwrap());
         assert!(is_animated_path(asset_path("bouncing-beach-ball.webp")).unwrap());
-
-        #[cfg(feature = "jxl")]
-        assert!(is_animated_path(asset_path("animation_icos4d.jxl")).unwrap());
-        #[cfg(not(feature = "jxl"))]
-        assert!(!is_animated_path(asset_path("animation_icos4d.jxl")).unwrap());
+        assert_eq!(
+            is_animated_path(asset_path("animation_icos4d.jxl")).unwrap(),
+            cfg!(feature = "jxl")
+        );
     }
 
     #[test]

@@ -30,7 +30,7 @@ iced_futures = "0.14"
 iced_runtime = "0.14"
 iced_widget = { version = "0.14", features = ["image"] }
 ignorable = "0.1.4"
-image = { version = "0.25" }
+image = { version = "0.25", default-features = false, features = ["gif", "png", "webp"] }
 infer = { version = "0.19", default-features = false }
 jxl-oxide = { version = "0.12", optional = true, features = ["moxcms"] }
 thiserror = "2.0"
