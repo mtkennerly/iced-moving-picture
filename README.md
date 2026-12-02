@@ -10,6 +10,7 @@ Supported formats:
 * APNG
 * WebP
 * JPEG XL (behind the `jxl` feature)
+* AVIF (behind the `avif` feature)
 
 [Sample code](example/src/main.rs) (run with: `cargo run -p example`)
 

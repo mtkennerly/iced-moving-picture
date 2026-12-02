@@ -38,6 +38,7 @@ enum Sample {
     Apng,
     WebP,
     Jxl,
+    Avif,
 }
 
 impl std::fmt::Display for Sample {
@@ -47,6 +48,7 @@ impl std::fmt::Display for Sample {
             Self::Apng => "APNG",
             Self::WebP => "WebP",
             Self::Jxl => "JXL",
+            Self::Avif => "AVIF",
         };
         label.fmt(f)
     }
@@ -72,6 +74,7 @@ struct App {
     apng: Option<moving_picture::Frames>,
     webp: Option<moving_picture::Frames>,
     jxl: Option<moving_picture::Frames>,
+    avif: Option<moving_picture::Frames>,
     paused: bool,
     looping: bool,
     frame_index: usize,
@@ -86,6 +89,7 @@ impl Default for App {
             apng: None,
             webp: None,
             jxl: None,
+            avif: None,
             paused: false,
             looping: true,
             frame_index: 0,
@@ -102,6 +106,7 @@ impl App {
         let webp =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/bouncing-beach-ball.webp");
         let jxl = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/animation_icos4d.jxl");
+        let avif = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/colors-animated.avif");
 
         (
             App::default(),
@@ -114,6 +119,8 @@ impl App {
                     .map(|res| Message::Loaded(Sample::WebP, res)),
                 moving_picture::Frames::load_from_path(jxl)
                     .map(|res| Message::Loaded(Sample::Jxl, res)),
+                moving_picture::Frames::load_from_path(avif)
+                    .map(|res| Message::Loaded(Sample::Avif, res)),
             ]),
         )
     }
@@ -129,6 +136,9 @@ impl App {
                     match sample {
                         Sample::Apng => {
                             self.apng = Some(frames);
+                        }
+                        Sample::Avif => {
+                            self.avif = Some(frames);
                         }
                         Sample::Gif => {
                             self.gif = Some(frames);
@@ -162,6 +172,7 @@ impl App {
 
                 let frames = match self.sample {
                     Sample::Apng => self.apng.as_ref(),
+                    Sample::Avif => self.avif.as_ref(),
                     Sample::Gif => self.gif.as_ref(),
                     Sample::Jxl => self.jxl.as_ref(),
                     Sample::WebP => self.webp.as_ref(),
@@ -177,6 +188,7 @@ impl App {
 
                 let frames = match sample {
                     Sample::Apng => self.apng.as_mut(),
+                    Sample::Avif => self.avif.as_mut(),
                     Sample::Gif => self.gif.as_mut(),
                     Sample::Jxl => self.jxl.as_mut(),
                     Sample::WebP => self.webp.as_mut(),
@@ -194,6 +206,7 @@ impl App {
     fn view(&self) -> Element<Message> {
         let frames = match self.sample {
             Sample::Apng => self.apng.as_ref(),
+            Sample::Avif => self.avif.as_ref(),
             Sample::Gif => self.gif.as_ref(),
             Sample::Jxl => self.jxl.as_ref(),
             Sample::WebP => self.webp.as_ref(),
@@ -213,7 +226,13 @@ impl App {
             column![
                 row![
                     pick_list(
-                        vec![Sample::Gif, Sample::Apng, Sample::WebP, Sample::Jxl],
+                        vec![
+                            Sample::Gif,
+                            Sample::Apng,
+                            Sample::WebP,
+                            Sample::Jxl,
+                            Sample::Avif,
+                        ],
                         Some(self.sample),
                         Message::Sample
                     ),

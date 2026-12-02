@@ -5,6 +5,7 @@
 * Added:
   * Support for animated WebP.
   * Support for animated JPEG XL (behind the `jxl` feature).
+  * Support for animated AVIF (behind the `avif` feature).
   * `is_animated_path`, `is_animated_reader`, and `is_animated_bytes`
     to check whether an image is a supported animation.
 

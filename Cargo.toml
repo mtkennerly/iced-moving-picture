@@ -18,6 +18,7 @@ mismatched_lifetime_syntaxes = "allow"
 
 [features]
 default = ["async-fs"]
+avif = ["dep:av1oxide"]
 jxl = ["dep:jxl-oxide"]
 tokio = ["dep:tokio"]
 
@@ -26,6 +27,7 @@ workspace = true
 
 [dependencies]
 async-fs = { version = "2.2", optional = true }
+av1oxide = { version = "0.5", optional = true }
 iced_futures = "0.14"
 iced_runtime = "0.14"
 iced_widget = { version = "0.14", features = ["image"] }

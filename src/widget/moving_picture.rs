@@ -42,6 +42,7 @@ pub enum Position {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Apng,
+    Avif,
     Gif,
     Jxl,
     WebP,
@@ -51,6 +52,7 @@ impl Format {
     fn detect(bytes: &[u8]) -> Option<Self> {
         match infer::get(bytes)?.mime_type() {
             "image/png" => Some(Self::Apng),
+            "image/avif" => Some(Self::Avif),
             "image/gif" => Some(Self::Gif),
             "image/jxl" => Some(Self::Jxl),
             "image/webp" => Some(Self::WebP),
@@ -61,6 +63,7 @@ impl Format {
     fn name(self) -> &'static str {
         match self {
             Self::Apng => "APNG",
+            Self::Avif => "AVIF",
             Self::Gif => "GIF",
             Self::Jxl => "JXL",
             Self::WebP => "WebP",
@@ -89,6 +92,10 @@ pub fn is_animated_reader<R: io::BufRead + io::Seek>(mut reader: R) -> Result<bo
 
     match Format::detect(&header[..read]) {
         Some(Format::Apng) => Ok(png::PngDecoder::new(reader)?.is_apng()?),
+        #[cfg(feature = "avif")]
+        Some(Format::Avif) => is_animated_avif(reader),
+        #[cfg(not(feature = "avif"))]
+        Some(Format::Avif) => Ok(false),
         Some(Format::Gif) => {
             let decoder = gif::GifDecoder::new(reader)?;
             let mut frames = decoder.into_frames();
@@ -107,6 +114,13 @@ pub fn is_animated_reader<R: io::BufRead + io::Seek>(mut reader: R) -> Result<bo
 
 /// Checks whether `bytes` contains a supported animated image without decoding the full animation.
 pub fn is_animated_bytes(bytes: &[u8]) -> Result<bool, Error> {
+    // AVIF parsing requires `&[u8]` rather than `io::Read`; handle it directly
+    // to avoid copying `bytes` into a `Vec` inside `is_animated_reader`.
+    #[cfg(feature = "avif")]
+    if Format::detect(bytes) == Some(Format::Avif) {
+        return is_animated_avif_bytes(bytes);
+    }
+
     is_animated_reader(io::Cursor::new(bytes))
 }
 
@@ -197,29 +211,16 @@ impl Frames {
         };
 
         let frames = match format {
-            Format::Apng => png::PngDecoder::new(io::Cursor::new(bytes))?
-                .apng()?
-                .into_frames()
-                .map(|result| result.map(Frame::from))
-                .collect::<Result<Vec<_>, _>>()?,
-            Format::Gif => gif::GifDecoder::new(io::Cursor::new(bytes))?
-                .into_frames()
-                .map(|result| result.map(Frame::from))
-                .collect::<Result<Vec<_>, _>>()?,
+            Format::Apng => collect_frames(png::PngDecoder::new(io::Cursor::new(bytes))?.apng()?)?,
+            #[cfg(feature = "avif")]
+            Format::Avif => decode_avif(&bytes)?,
+            #[cfg(not(feature = "avif"))]
+            Format::Avif => return Err(unsupported_feature_err(format, "avif")),
+            Format::Gif => collect_frames(gif::GifDecoder::new(io::Cursor::new(bytes))?)?,
             #[cfg(feature = "jxl")]
             Format::Jxl => decode_jxl(bytes)?,
             #[cfg(not(feature = "jxl"))]
-            Format::Jxl => {
-                return Err(image::ImageError::Unsupported(
-                    image::error::UnsupportedError::from_format_and_kind(
-                        image::error::ImageFormatHint::Name("JXL".into()),
-                        image::error::UnsupportedErrorKind::GenericFeature(
-                            "JXL support requires the 'jxl' feature".into(),
-                        ),
-                    ),
-                )
-                .into());
-            }
+            Format::Jxl => return Err(unsupported_feature_err(format, "jxl")),
             Format::WebP => {
                 let mut decoder = webp::WebPDecoder::new(io::Cursor::new(bytes))?;
                 if decoder.has_animation() {
@@ -228,21 +229,12 @@ impl Frames {
                     // transparent.
                     decoder.set_background_color(image::Rgba([0, 0, 0, 0]))?;
                 }
-                decoder
-                    .into_frames()
-                    .map(|result| result.map(Frame::from))
-                    .collect::<Result<Vec<_>, _>>()?
+                collect_frames(decoder)?
             }
         };
 
         let Some(first) = frames.first().cloned() else {
-            return Err(
-                image::ImageError::Decoding(image::error::DecodingError::new(
-                    image::error::ImageFormatHint::Name(format.name().into()),
-                    "Image contains no frames",
-                ))
-                .into(),
-            );
+            return Err(decode_err(format, "Image contains no frames"));
         };
 
         Ok(Frames {
@@ -335,13 +327,91 @@ impl From<image::Frame> for Frame {
     }
 }
 
-#[cfg(feature = "jxl")]
-fn jxl_decode_err(err: Box<dyn std::error::Error + Send + Sync>) -> Error {
+fn collect_frames<'a>(decoder: impl AnimationDecoder<'a>) -> Result<Vec<Frame>, image::ImageError> {
+    decoder
+        .into_frames()
+        .map(|result| result.map(Frame::from))
+        .collect()
+}
+
+fn decode_err(format: Format, err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     image::ImageError::Decoding(image::error::DecodingError::new(
-        image::error::ImageFormatHint::Name("JXL".into()),
+        image::error::ImageFormatHint::Name(format.name().into()),
         err,
     ))
     .into()
+}
+
+#[cfg(not(all(feature = "avif", feature = "jxl")))]
+fn unsupported_feature_err(format: Format, feature: &str) -> Error {
+    image::ImageError::Unsupported(image::error::UnsupportedError::from_format_and_kind(
+        image::error::ImageFormatHint::Name(format.name().into()),
+        image::error::UnsupportedErrorKind::GenericFeature(format!(
+            "{} support requires the '{feature}' feature",
+            format.name(),
+        )),
+    ))
+    .into()
+}
+
+#[cfg(any(feature = "avif", feature = "jxl"))]
+fn unpremultiply_rgba8(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 0 {
+            px[..3].fill(0);
+        } else if a < 255 {
+            let a16 = u16::from(a);
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * 255 + a16 / 2) / a16).min(255) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "avif")]
+fn is_animated_avif_bytes(bytes: &[u8]) -> Result<bool, Error> {
+    let info =
+        av1oxide::avif::parse_sequence_info(bytes).map_err(|err| decode_err(Format::Avif, err))?;
+    Ok(info.frame_count > 1)
+}
+
+#[cfg(feature = "avif")]
+fn is_animated_avif<R: io::Read>(mut reader: R) -> Result<bool, Error> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    is_animated_avif_bytes(&bytes)
+}
+
+#[cfg(feature = "avif")]
+fn decode_avif(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
+    let mut decoder = av1oxide::avif::AvifSequenceDecoder::new(bytes)
+        .map_err(|err| decode_err(Format::Avif, err))?;
+    if decoder.frame_count() <= 1 {
+        return Ok(Vec::new());
+    }
+
+    let premultiplied = decoder.info().premultiplied_alpha;
+    let mut frames = Vec::with_capacity(decoder.frame_count());
+
+    while let Some(frame) = decoder
+        .next_frame()
+        .map_err(|err| decode_err(Format::Avif, err))?
+    {
+        let delay = Duration::from_secs_f64(frame.duration_sec.max(0.0));
+        let mut rgba = frame
+            .image
+            .to_rgba8()
+            .map_err(|err| decode_err(Format::Avif, err))?;
+        if premultiplied {
+            unpremultiply_rgba8(&mut rgba.pixels);
+        }
+
+        let handle = iced_image::Handle::from_rgba(rgba.width, rgba.height, rgba.pixels);
+        frames.push(Frame { delay, handle });
+    }
+
+    Ok(frames)
 }
 
 #[cfg(feature = "jxl")]
@@ -356,20 +426,25 @@ fn is_animated_jxl<R: io::Read>(mut reader: R) -> Result<bool, Error> {
         }
         let count = reader.read(&mut buf[valid..])?;
         if count == 0 {
-            return Err(jxl_decode_err(
+            return Err(decode_err(
+                Format::Jxl,
                 io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "reader ended before parsing image header",
-                )
-                .into(),
+                ),
             ));
         }
         valid += count;
-        let consumed = uninit.feed_bytes(&buf[..valid]).map_err(jxl_decode_err)?;
+        let consumed = uninit
+            .feed_bytes(&buf[..valid])
+            .map_err(|err| decode_err(Format::Jxl, err))?;
         buf.copy_within(consumed..valid, 0);
         valid -= consumed;
 
-        match uninit.try_init().map_err(jxl_decode_err)? {
+        match uninit
+            .try_init()
+            .map_err(|err| decode_err(Format::Jxl, err))?
+        {
             jxl_oxide::InitializeResult::NeedMoreData(next) => {
                 uninit = next;
             }
@@ -386,7 +461,7 @@ fn is_animated_jxl<R: io::Read>(mut reader: R) -> Result<bool, Error> {
 fn decode_jxl(bytes: Vec<u8>) -> Result<Vec<Frame>, Error> {
     let mut decoder = jxl_oxide::JxlImage::builder()
         .read(io::Cursor::new(bytes))
-        .map_err(jxl_decode_err)?;
+        .map_err(|err| decode_err(Format::Jxl, err))?;
 
     let Some(animation) = &decoder.image_header().metadata.animation else {
         return Ok(Vec::new());
@@ -409,7 +484,9 @@ fn decode_jxl(bytes: Vec<u8>) -> Result<Vec<Frame>, Error> {
     let mut frames = Vec::with_capacity(keyframe_count);
 
     for idx in 0..keyframe_count {
-        let render = decoder.render_frame(idx).map_err(jxl_decode_err)?;
+        let render = decoder
+            .render_frame(idx)
+            .map_err(|err| decode_err(Format::Jxl, err))?;
         let delay = Duration::from_secs_f64(f64::from(render.duration()) * secs_per_tick);
 
         let mut stream = render.stream();
@@ -431,26 +508,15 @@ fn decode_jxl(bytes: Vec<u8>) -> Result<Vec<Frame>, Error> {
                 rgba
             }
             _ => {
-                return Err(jxl_decode_err(
-                    format!("Unsupported JXL channel count: {channels}").into(),
+                return Err(decode_err(
+                    Format::Jxl,
+                    format!("Unsupported JXL channel count: {channels}"),
                 ));
             }
         };
 
         if alpha_associated {
-            for px in rgba.as_chunks_mut::<4>().0 {
-                let a = px[3];
-                if a == 0 {
-                    px[0] = 0;
-                    px[1] = 0;
-                    px[2] = 0;
-                } else if a < 255 {
-                    let a16 = u16::from(a);
-                    px[0] = ((u16::from(px[0]) * 255 + a16 / 2) / a16).min(255) as u8;
-                    px[1] = ((u16::from(px[1]) * 255 + a16 / 2) / a16).min(255) as u8;
-                    px[2] = ((u16::from(px[2]) * 255 + a16 / 2) / a16).min(255) as u8;
-                }
-            }
+            unpremultiply_rgba8(&mut rgba);
         }
 
         let handle = iced_image::Handle::from_rgba(width, height, rgba);
@@ -856,12 +922,56 @@ mod tests {
         ]
     }
 
+    fn static_avif_bytes() -> Vec<u8> {
+        // Minimal valid 1x1 static AVIF (from AOMediaCodec/libavif white_1x1.avif).
+        vec![
+            0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00,
+            0x00, 0x00, 0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x66, 0x31, 0x6d, 0x69, 0x61, 0x66,
+            0x4d, 0x41, 0x31, 0x41, 0x00, 0x00, 0x00, 0xf2, 0x6d, 0x65, 0x74, 0x61, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x68, 0x64, 0x6c, 0x72, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6c, 0x69, 0x62, 0x61, 0x76, 0x69, 0x66, 0x00,
+            0x00, 0x00, 0x00, 0x0e, 0x70, 0x69, 0x74, 0x6d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x1e, 0x69, 0x6c, 0x6f, 0x63, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x1a, 0x00, 0x00,
+            0x00, 0x17, 0x00, 0x00, 0x00, 0x28, 0x69, 0x69, 0x6e, 0x66, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x1a, 0x69, 0x6e, 0x66, 0x65, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x43, 0x6f, 0x6c, 0x6f, 0x72, 0x00,
+            0x00, 0x00, 0x00, 0x6a, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0x4b, 0x69, 0x70,
+            0x63, 0x6f, 0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x70, 0x69,
+            0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08, 0x08, 0x08, 0x00, 0x00, 0x00, 0x0c,
+            0x61, 0x76, 0x31, 0x43, 0x81, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x63, 0x6f,
+            0x6c, 0x72, 0x6e, 0x63, 0x6c, 0x78, 0x00, 0x01, 0x00, 0x0d, 0x00, 0x06, 0x80, 0x00,
+            0x00, 0x00, 0x17, 0x69, 0x70, 0x6d, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x01, 0x04, 0x01, 0x02, 0x83, 0x04, 0x00, 0x00, 0x00, 0x1f, 0x6d, 0x64,
+            0x61, 0x74, 0x12, 0x00, 0x0a, 0x07, 0x38, 0x00, 0x06, 0x10, 0x10, 0xd0, 0x69, 0x32,
+            0x0a, 0x1f, 0xf0, 0x3f, 0xff, 0xff, 0xc4, 0x00, 0x00, 0xaf, 0x70,
+        ]
+    }
+
     #[test]
     fn decode_apng() {
         let frames = Frames::from_bytes(asset_bytes("3d2.png")).unwrap();
 
         assert_eq!(frames.len(), 80);
         assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
+    }
+
+    #[test]
+    #[cfg(feature = "avif")]
+    fn decode_avif() {
+        let frames = Frames::from_bytes(asset_bytes("colors-animated.avif")).unwrap();
+
+        assert!(frames.len() > 1);
+        assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
+    }
+
+    #[test]
+    #[cfg(not(feature = "avif"))]
+    fn avif_without_feature_returns_error() {
+        let err = Frames::from_bytes(asset_bytes("colors-animated.avif")).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
     }
 
     #[test]
@@ -923,6 +1033,13 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "avif")]
+    fn static_avif_returns_error() {
+        let err = Frames::from_bytes(static_avif_bytes()).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
+    }
+
+    #[test]
     #[cfg(feature = "jxl")]
     fn static_jxl_returns_error() {
         let err = Frames::from_bytes(static_jxl_bytes()).unwrap_err();
@@ -944,6 +1061,10 @@ mod tests {
     #[test]
     fn probe_animated_assets() {
         assert!(is_animated_path(asset_path("3d2.png")).unwrap());
+        assert_eq!(
+            is_animated_path(asset_path("colors-animated.avif")).unwrap(),
+            cfg!(feature = "avif")
+        );
         assert!(is_animated_path(asset_path("rust-lang-ferris.gif")).unwrap());
         assert!(is_animated_path(asset_path("bouncing-beach-ball.webp")).unwrap());
         assert_eq!(
@@ -955,6 +1076,7 @@ mod tests {
     #[test]
     fn probe_static_and_unknown() {
         assert!(!is_animated_bytes(&static_png_bytes()).unwrap());
+        assert!(!is_animated_bytes(&static_avif_bytes()).unwrap());
         assert!(!is_animated_bytes(&static_gif_bytes()).unwrap());
         assert!(!is_animated_bytes(&static_webp_bytes()).unwrap());
         assert!(!is_animated_bytes(&static_jxl_bytes()).unwrap());
