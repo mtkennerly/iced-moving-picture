@@ -9,6 +9,7 @@ Supported formats:
 * GIF
 * APNG
 * WebP
+* JPEG XL (behind the `jxl` feature)
 
 [Sample code](example/src/main.rs) (run with: `cargo run -p example`)
 

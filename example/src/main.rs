@@ -48,6 +48,7 @@ struct App {
     gif: Option<moving_picture::Frames>,
     apng: Option<moving_picture::Frames>,
     webp: Option<moving_picture::Frames>,
+    jxl: Option<moving_picture::Frames>,
     paused: bool,
     looping: bool,
     frame_index: usize,
@@ -61,6 +62,7 @@ impl Default for App {
             gif: None,
             apng: None,
             webp: None,
+            jxl: None,
             paused: false,
             looping: true,
             frame_index: 0,
@@ -76,6 +78,7 @@ impl App {
         let apng = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/3d2.png");
         let webp =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/bouncing-beach-ball.webp");
+        let jxl = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets/animation_icos4d.jxl");
 
         (
             App::default(),
@@ -85,6 +88,8 @@ impl App {
                 moving_picture::Frames::load_from_path(apng, moving_picture::Kind::Apng)
                     .map(Message::Loaded),
                 moving_picture::Frames::load_from_path(webp, moving_picture::Kind::WebP)
+                    .map(Message::Loaded),
+                moving_picture::Frames::load_from_path(jxl, moving_picture::Kind::Jxl)
                     .map(Message::Loaded),
             ]),
         )
@@ -104,6 +109,9 @@ impl App {
                         }
                         moving_picture::Kind::Gif => {
                             self.gif = Some(frames);
+                        }
+                        moving_picture::Kind::Jxl => {
+                            self.jxl = Some(frames);
                         }
                         moving_picture::Kind::WebP => {
                             self.webp = Some(frames);
@@ -132,6 +140,7 @@ impl App {
                 let frames = match self.kind {
                     moving_picture::Kind::Apng => self.apng.as_ref(),
                     moving_picture::Kind::Gif => self.gif.as_ref(),
+                    moving_picture::Kind::Jxl => self.jxl.as_ref(),
                     moving_picture::Kind::WebP => self.webp.as_ref(),
                 };
 
@@ -146,6 +155,7 @@ impl App {
                 let frames = match kind {
                     moving_picture::Kind::Apng => self.apng.as_mut(),
                     moving_picture::Kind::Gif => self.gif.as_mut(),
+                    moving_picture::Kind::Jxl => self.jxl.as_mut(),
                     moving_picture::Kind::WebP => self.webp.as_mut(),
                 };
 
@@ -162,6 +172,7 @@ impl App {
         let frames = match self.kind {
             moving_picture::Kind::Apng => self.apng.as_ref(),
             moving_picture::Kind::Gif => self.gif.as_ref(),
+            moving_picture::Kind::Jxl => self.jxl.as_ref(),
             moving_picture::Kind::WebP => self.webp.as_ref(),
         };
 
@@ -183,6 +194,7 @@ impl App {
                             moving_picture::Kind::Gif,
                             moving_picture::Kind::Apng,
                             moving_picture::Kind::WebP,
+                            moving_picture::Kind::Jxl,
                         ],
                         Some(self.kind),
                         Message::Kind

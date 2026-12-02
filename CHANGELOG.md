@@ -2,6 +2,7 @@
 
 * Added:
   * Support for animated WebP (`Kind::WebP`).
+  * Support for animated JPEG XL (`Kind::Jxl`, behind the `jxl` feature).
 
 ## v0.3.1 (2026-11-15)
 

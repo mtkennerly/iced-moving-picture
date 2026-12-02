@@ -43,6 +43,8 @@ pub enum Position {
 pub enum Kind {
     Apng,
     Gif,
+    #[cfg(feature = "jxl")]
+    Jxl,
     WebP,
 }
 
@@ -51,6 +53,8 @@ impl std::fmt::Display for Kind {
         let label = match self {
             Self::Apng => "APNG",
             Self::Gif => "GIF",
+            #[cfg(feature = "jxl")]
+            Self::Jxl => "JXL",
             Self::WebP => "WebP",
         };
 
@@ -154,6 +158,8 @@ impl Frames {
 
                 (total_bytes, frames)
             }
+            #[cfg(feature = "jxl")]
+            Kind::Jxl => decode_jxl(bytes)?,
             Kind::WebP => {
                 let mut decoder = webp::WebPDecoder::new(io::Cursor::new(bytes))?;
                 if decoder.has_animation() {
@@ -279,6 +285,93 @@ impl From<image::Frame> for Frame {
 
         Self { delay, handle }
     }
+}
+
+#[cfg(feature = "jxl")]
+fn decode_jxl(bytes: Vec<u8>) -> Result<(u64, Vec<Frame>), Error> {
+    let decode_err = |err: Box<dyn std::error::Error + Send + Sync>| -> Error {
+        image::ImageError::Decoding(image::error::DecodingError::new(
+            image::error::ImageFormatHint::Name("JXL".into()),
+            err,
+        ))
+        .into()
+    };
+
+    let mut decoder = jxl_oxide::JxlImage::builder()
+        .read(io::Cursor::new(bytes))
+        .map_err(decode_err)?;
+
+    let Some(animation) = &decoder.image_header().metadata.animation else {
+        return Ok((0, Vec::new()));
+    };
+    let secs_per_tick = f64::from(animation.tps_denominator) / f64::from(animation.tps_numerator);
+
+    let alpha_associated = decoder
+        .image_header()
+        .metadata
+        .ec_info
+        .iter()
+        .find_map(|ec| ec.alpha_associated())
+        .unwrap_or(false);
+
+    decoder.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
+        jxl_oxide::RenderingIntent::Relative,
+    ));
+
+    let total_bytes = u64::from(decoder.width()) * u64::from(decoder.height()) * 4;
+    let keyframe_count = decoder.num_loaded_keyframes();
+    let mut frames = Vec::with_capacity(keyframe_count);
+
+    for idx in 0..keyframe_count {
+        let render = decoder.render_frame(idx).map_err(decode_err)?;
+        let delay = Duration::from_secs_f64(f64::from(render.duration()) * secs_per_tick);
+
+        let mut stream = render.stream();
+        let width = stream.width();
+        let height = stream.height();
+        let channels = stream.channels() as usize;
+        let pixel_count = width as usize * height as usize;
+
+        let mut raw = vec![0u8; pixel_count * channels];
+        stream.write_to_buffer(&mut raw);
+
+        let mut rgba = match channels {
+            4 => raw,
+            3 => {
+                let mut rgba = Vec::with_capacity(pixel_count * 4);
+                for &[r, g, b] in raw.as_chunks::<3>().0 {
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+                rgba
+            }
+            _ => {
+                return Err(decode_err(
+                    format!("Unsupported JXL channel count: {channels}").into(),
+                ));
+            }
+        };
+
+        if alpha_associated {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else if a < 255 {
+                    let a16 = u16::from(a);
+                    px[0] = ((u16::from(px[0]) * 255 + a16 / 2) / a16).min(255) as u8;
+                    px[1] = ((u16::from(px[1]) * 255 + a16 / 2) / a16).min(255) as u8;
+                    px[2] = ((u16::from(px[2]) * 255 + a16 / 2) / a16).min(255) as u8;
+                }
+            }
+        }
+
+        let handle = iced_image::Handle::from_rgba(width, height, rgba);
+        frames.push(Frame { delay, handle });
+    }
+
+    Ok((total_bytes, frames))
 }
 
 struct State {
@@ -661,6 +754,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "jxl")]
+    fn decode_jxl() {
+        let frames = Frames::from_bytes(asset_bytes("animation_icos4d.jxl"), Kind::Jxl).unwrap();
+
+        assert_eq!(frames.kind(), Kind::Jxl);
+        assert!(frames.len() > 1);
+        assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
+    }
+
+    #[test]
     fn decode_webp() {
         let frames =
             Frames::from_bytes(asset_bytes("bouncing-beach-ball.webp"), Kind::WebP).unwrap();
@@ -688,6 +791,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[cfg(feature = "jxl")]
+    fn static_jxl_returns_error() {
+        // Minimal valid static JPEG XL codestream.
+        let bytes = vec![
+            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38,
+            0x41, 0x3c, 0xb6, 0x3a, 0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a,
+            0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
+        ];
+
+        let err = Frames::from_bytes(bytes, Kind::Jxl).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
     }
 
     #[test]
