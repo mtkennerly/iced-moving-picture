@@ -9,7 +9,7 @@ use iced_moving_picture::widget::moving_picture;
 fn main() {
     iced::application(App::new, App::update, App::view)
         .window(window::Settings {
-            size: Size::new(498.0, 164.0),
+            size: Size::new(500.0, 280.0),
             ..Default::default()
         })
         .title(App::title)

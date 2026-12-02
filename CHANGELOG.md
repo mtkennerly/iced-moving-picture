@@ -9,6 +9,7 @@
   * Support for animated AVIF (behind the `avif` feature).
   * `is_animated_path`, `is_animated_reader`, and `is_animated_bytes`
     to check whether an image is a supported animation.
+  * `Frames::from_bytes` now accepts `impl AsRef<[u8]>` instead of only `Vec<u8>`.
 * Fixed:
   * Frame redraw scheduling used the previous frame's delay instead of the new frame's delay.
   * Unpausing counted paused time as elapsed and skipped the current frame.

@@ -9,13 +9,13 @@ use std::{
 use iced_runtime::Task;
 use iced_widget::core::{
     border::Radius,
-    image::{self as iced_image, FilterMethod, Handle, Image},
+    image::{self as iced_image, FilterMethod, Handle},
     layout,
     mouse::Cursor,
     renderer,
     widget::{tree, Tree},
-    window, Clipboard, ContentFit, Element, Event, Layout, Length, Point, Rectangle, Rotation,
-    Shell, Size, Vector, Widget,
+    window, Clipboard, ContentFit, Element, Event, Layout, Length, Rectangle, Rotation, Shell,
+    Size, Widget,
 };
 use image::{
     codecs::{gif, png, webp},
@@ -155,8 +155,6 @@ impl std::convert::From<std::io::Error> for Error {
 #[derive(ignorable::Debug)]
 pub struct Frames {
     #[ignored(Debug)]
-    first: Frame,
-    #[ignored(Debug)]
     frames: Vec<Frame>,
     pending_seek: Mutex<Option<usize>>,
 }
@@ -199,9 +197,10 @@ impl Frames {
     }
 
     /// Decode [`Frames`] from the supplied bytes
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
-        let Some(format) = Format::detect(&bytes) else {
-            let hint = match infer::get(&bytes) {
+    pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Self, Error> {
+        let bytes = bytes.as_ref();
+        let Some(format) = Format::detect(bytes) else {
+            let hint = match infer::get(bytes) {
                 Some(kind) => image::error::ImageFormatHint::Name(kind.mime_type().into()),
                 None => image::error::ImageFormatHint::Unknown,
             };
@@ -217,7 +216,7 @@ impl Frames {
         let frames = match format {
             Format::Apng => collect_frames(png::PngDecoder::new(io::Cursor::new(bytes))?.apng()?)?,
             #[cfg(feature = "avif")]
-            Format::Avif => decode_avif(&bytes)?,
+            Format::Avif => decode_avif(bytes)?,
             #[cfg(not(feature = "avif"))]
             Format::Avif => return Err(unsupported_feature_err(format, "avif")),
             Format::Gif => collect_frames(gif::GifDecoder::new(io::Cursor::new(bytes))?)?,
@@ -241,13 +240,14 @@ impl Frames {
             return Err(decode_err(format, "Image is not animated"));
         }
 
-        let first = frames[0].clone();
-
         Ok(Frames {
-            first,
             frames,
             pending_seek: Mutex::new(None),
         })
+    }
+
+    fn first(&self) -> &Frame {
+        &self.frames[0]
     }
 
     /// Returns the total number of frames.
@@ -308,7 +308,6 @@ impl Frames {
 impl Clone for Frames {
     fn clone(&self) -> Self {
         Self {
-            first: self.first.clone(),
             frames: self.frames.clone(),
             pending_seek: Mutex::new(None),
         }
@@ -464,7 +463,7 @@ fn is_animated_jxl<R: io::Read>(mut reader: R) -> Result<bool, Error> {
 }
 
 #[cfg(feature = "jxl")]
-fn decode_jxl(bytes: Vec<u8>) -> Result<Vec<Frame>, Error> {
+fn decode_jxl(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
     let mut decoder = jxl_oxide::JxlImage::builder()
         .read(io::Cursor::new(bytes))
         .map_err(|err| decode_err(Format::Jxl, err))?;
@@ -715,10 +714,11 @@ where
     }
 
     fn state(&self) -> tree::State {
+        let first = self.frames.first();
         tree::State::new(State {
-            first_handle_id: self.frames.first.handle.id(),
+            first_handle_id: first.handle.id(),
             index: 0,
-            current: self.frames.first.clone().into(),
+            current: first.clone().into(),
             paused_elapsed: self.paused.then_some(Duration::ZERO),
             ended: false,
         })
@@ -726,12 +726,13 @@ where
 
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State>();
+        let first = self.frames.first();
 
-        if state.first_handle_id != self.frames.first.handle.id() {
+        if state.first_handle_id != first.handle.id() {
             *state = State {
-                first_handle_id: self.frames.first.handle.id(),
+                first_handle_id: first.handle.id(),
                 index: 0,
-                current: self.frames.first.clone().into(),
+                current: first.clone().into(),
                 paused_elapsed: self.paused.then_some(Duration::ZERO),
                 ended: false,
             };
@@ -749,7 +750,7 @@ where
         iced_widget::image::layout(
             renderer,
             limits,
-            &self.frames.first.handle,
+            &self.frames.first().handle,
             self.width,
             self.height,
             None,
@@ -851,57 +852,18 @@ where
     ) {
         let state = tree.state.downcast_ref::<State>();
 
-        // Pulled from iced_native::widget::<Image as Widget>::draw
-        //
-        // TODO: export iced_native::widget::image::draw as standalone function
-        if let Some(Size { width, height }) = renderer.measure_image(&state.current.frame.handle) {
-            let image_size = Size::new(width as f32, height as f32);
-            let rotated_size = self.rotation.apply(image_size);
-
-            let bounds = layout.bounds();
-            let adjusted_fit = self.content_fit.fit(rotated_size, bounds.size());
-
-            let scale = Vector::new(
-                adjusted_fit.width / rotated_size.width,
-                adjusted_fit.height / rotated_size.height,
-            );
-
-            let final_size = image_size * scale;
-
-            let position = match self.content_fit {
-                ContentFit::None => Point::new(
-                    bounds.x + (rotated_size.width - adjusted_fit.width) / 2.0,
-                    bounds.y + (rotated_size.height - adjusted_fit.height) / 2.0,
-                ),
-                _ => Point::new(
-                    bounds.center_x() - final_size.width / 2.0,
-                    bounds.center_y() - final_size.height / 2.0,
-                ),
-            };
-
-            let drawing_bounds = Rectangle::new(position, final_size);
-
-            let render = |renderer: &mut Renderer| {
-                renderer.draw_image(
-                    Image {
-                        handle: state.current.frame.handle.clone(),
-                        filter_method: self.filter_method,
-                        rotation: self.rotation.radians(),
-                        border_radius: self.border_radius,
-                        opacity: self.opacity,
-                        snap: true,
-                    },
-                    drawing_bounds,
-                    drawing_bounds,
-                );
-            };
-
-            if adjusted_fit.width > bounds.width || adjusted_fit.height > bounds.height {
-                renderer.with_layer(bounds, render);
-            } else {
-                render(renderer);
-            }
-        }
+        iced_widget::image::draw(
+            renderer,
+            layout,
+            &state.current.frame.handle,
+            None,
+            self.border_radius,
+            self.content_fit,
+            self.filter_method,
+            self.rotation,
+            self.opacity,
+            1.0,
+        );
     }
 }
 
@@ -1107,7 +1069,7 @@ mod tests {
 
     #[test]
     fn unsupported_format_returns_error() {
-        let err = Frames::from_bytes(b"not an image".to_vec()).unwrap_err();
+        let err = Frames::from_bytes(b"not an image").unwrap_err();
         assert!(matches!(err, Error::Image(_)));
     }
 
