@@ -8,16 +8,28 @@ use image::{
 
 use crate::widget::moving_picture::Error;
 
+const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
+const MIN_GIF_DELAY: Duration = Duration::from_millis(20);
+
+fn normalize_delay(format: Format, delay: Duration) -> Duration {
+    match format {
+        // Match browser behavior: GIF delays of 0ms or 10ms default to 100ms.
+        Format::Gif if delay < MIN_GIF_DELAY => DEFAULT_FRAME_DELAY,
+        _ if delay.is_zero() => DEFAULT_FRAME_DELAY,
+        _ => delay,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) delay: Duration,
     pub(crate) handle: iced_image::Handle,
 }
 
-impl From<image::Frame> for Frame {
-    fn from(frame: image::Frame) -> Self {
+impl Frame {
+    fn from_image(format: Format, frame: image::Frame) -> Self {
         let (width, height) = frame.buffer().dimensions();
-        let delay = frame.delay().into();
+        let delay = normalize_delay(format, frame.delay().into());
         let handle = iced_image::Handle::from_rgba(width, height, frame.into_buffer().into_vec());
 
         Self { delay, handle }
@@ -145,12 +157,15 @@ pub(crate) fn frames(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
     };
 
     let frames = match format {
-        Format::Apng => collect_frames(png::PngDecoder::new(io::Cursor::new(bytes))?.apng()?)?,
+        Format::Apng => collect_frames(
+            format,
+            png::PngDecoder::new(io::Cursor::new(bytes))?.apng()?,
+        )?,
         #[cfg(feature = "avif")]
         Format::Avif => avif::frames(bytes)?,
         #[cfg(not(feature = "avif"))]
         Format::Avif => return Err(format.unsupported_feature("avif")),
-        Format::Gif => collect_frames(gif::GifDecoder::new(io::Cursor::new(bytes))?)?,
+        Format::Gif => collect_frames(format, gif::GifDecoder::new(io::Cursor::new(bytes))?)?,
         #[cfg(feature = "jxl")]
         Format::Jxl => jxl::frames(bytes)?,
         #[cfg(not(feature = "jxl"))]
@@ -163,7 +178,7 @@ pub(crate) fn frames(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
                 // transparent.
                 decoder.set_background_color(image::Rgba([0, 0, 0, 0]))?;
             }
-            collect_frames(decoder)?
+            collect_frames(format, decoder)?
         }
     };
 
@@ -174,10 +189,13 @@ pub(crate) fn frames(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
     Ok(frames)
 }
 
-fn collect_frames<'a>(decoder: impl AnimationDecoder<'a>) -> Result<Vec<Frame>, image::ImageError> {
+fn collect_frames<'a>(
+    format: Format,
+    decoder: impl AnimationDecoder<'a>,
+) -> Result<Vec<Frame>, image::ImageError> {
     decoder
         .into_frames()
-        .map(|result| result.map(Frame::from))
+        .map(|result| result.map(|frame| Frame::from_image(format, frame)))
         .collect()
 }
 
@@ -202,7 +220,7 @@ mod avif {
 
     use iced_widget::core::image as iced_image;
 
-    use super::{unpremultiply_rgba8, Error, Format, Frame};
+    use super::{normalize_delay, unpremultiply_rgba8, Error, Format, Frame};
 
     pub(super) fn is_animated_bytes(bytes: &[u8]) -> Result<bool, Error> {
         let info =
@@ -230,7 +248,10 @@ mod avif {
             .next_frame()
             .map_err(|err| Format::Avif.error(err))?
         {
-            let delay = Duration::try_from_secs_f64(frame.duration_sec).unwrap_or(Duration::ZERO);
+            let delay = normalize_delay(
+                Format::Avif,
+                Duration::try_from_secs_f64(frame.duration_sec).unwrap_or(Duration::ZERO),
+            );
             let mut rgba = frame
                 .image
                 .to_rgba8()
@@ -253,7 +274,7 @@ mod jxl {
 
     use iced_widget::core::image as iced_image;
 
-    use super::{unpremultiply_rgba8, Error, Format, Frame};
+    use super::{normalize_delay, unpremultiply_rgba8, Error, Format, Frame};
 
     pub(super) fn is_animated<R: io::Read>(mut reader: R) -> Result<bool, Error> {
         let mut uninit = jxl_oxide::JxlImage::builder().build_uninit();
@@ -321,8 +342,11 @@ mod jxl {
             let render = decoder
                 .render_frame(idx)
                 .map_err(|err| Format::Jxl.error(err))?;
-            let delay = Duration::try_from_secs_f64(f64::from(render.duration()) * secs_per_tick)
-                .unwrap_or(Duration::ZERO);
+            let delay = normalize_delay(
+                Format::Jxl,
+                Duration::try_from_secs_f64(f64::from(render.duration()) * secs_per_tick)
+                    .unwrap_or(Duration::ZERO),
+            );
 
             let mut stream = render.stream();
             let width = stream.width();
@@ -381,6 +405,7 @@ mod tests {
 
     use iced_widget::core::image::Handle;
     use image::ImageEncoder;
+    use test_case::test_case;
 
     use super::*;
     use crate::widget::moving_picture::{Frames, DEFAULT_SPEED};
@@ -573,29 +598,38 @@ mod tests {
         assert!(matches!(err, Error::Image(_)));
     }
 
-    #[test]
-    fn probe_animated_assets() {
-        assert!(is_animated_path(asset_path("3d2.png")).unwrap());
-        assert_eq!(
-            is_animated_path(asset_path("colors-animated.avif")).unwrap(),
-            cfg!(feature = "avif")
-        );
-        assert!(is_animated_path(asset_path("rust-lang-ferris.gif")).unwrap());
-        assert!(is_animated_path(asset_path("bouncing-beach-ball.webp")).unwrap());
-        assert_eq!(
-            is_animated_path(asset_path("animation_icos4d.jxl")).unwrap(),
-            cfg!(feature = "jxl")
-        );
+    #[test_case("3d2.png", true ; "apng")]
+    #[test_case("colors-animated.avif", cfg!(feature = "avif") ; "avif")]
+    #[test_case("rust-lang-ferris.gif", true ; "gif")]
+    #[test_case("bouncing-beach-ball.webp", true ; "webp")]
+    #[test_case("animation_icos4d.jxl", cfg!(feature = "jxl") ; "jxl")]
+    fn probe_animated_assets(name: &str, expected: bool) {
+        assert_eq!(is_animated_path(asset_path(name)).unwrap(), expected);
     }
 
-    #[test]
-    fn probe_static_and_unknown() {
-        assert!(!is_animated_bytes(&static_png_bytes()).unwrap());
-        assert!(!is_animated_bytes(&static_avif_bytes()).unwrap());
-        assert!(!is_animated_bytes(&static_gif_bytes()).unwrap());
-        assert!(!is_animated_bytes(&static_webp_bytes()).unwrap());
-        assert!(!is_animated_bytes(&static_jxl_bytes()).unwrap());
-        assert!(!is_animated_bytes(b"not an image").unwrap());
-        assert!(!is_animated_bytes(b"").unwrap());
+    #[test_case(static_png_bytes() ; "static_png")]
+    #[test_case(static_avif_bytes() ; "static_avif")]
+    #[test_case(static_gif_bytes() ; "static_gif")]
+    #[test_case(static_webp_bytes() ; "static_webp")]
+    #[test_case(static_jxl_bytes() ; "static_jxl")]
+    #[test_case(b"not an image".to_vec() ; "not_an_image")]
+    #[test_case(Vec::new() ; "empty")]
+    fn probe_static_and_unknown(bytes: Vec<u8>) {
+        assert!(!is_animated_bytes(&bytes).unwrap());
+    }
+
+    #[test_case(Format::Gif, Duration::ZERO => DEFAULT_FRAME_DELAY ; "gif_zero")]
+    #[test_case(Format::Gif, Duration::from_millis(10) => DEFAULT_FRAME_DELAY ; "gif_10ms")]
+    #[test_case(Format::Gif, Duration::from_millis(20) => Duration::from_millis(20) ; "gif_20ms")]
+    #[test_case(Format::Apng, Duration::ZERO => DEFAULT_FRAME_DELAY ; "apng_zero")]
+    #[test_case(Format::Apng, Duration::from_millis(8) => Duration::from_millis(8) ; "apng_8ms")]
+    #[test_case(Format::WebP, Duration::ZERO => DEFAULT_FRAME_DELAY ; "webp_zero")]
+    #[test_case(Format::Avif, Duration::ZERO => DEFAULT_FRAME_DELAY ; "avif_zero")]
+    #[test_case(Format::Jxl, Duration::ZERO => DEFAULT_FRAME_DELAY ; "jxl_zero")]
+    fn normalize_delay_handles_zero_and_tiny_gif_delays(
+        format: Format,
+        delay: Duration,
+    ) -> Duration {
+        normalize_delay(format, delay)
     }
 }

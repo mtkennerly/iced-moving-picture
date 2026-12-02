@@ -26,12 +26,21 @@ pub use crate::decode::{is_animated_bytes, is_animated_path, is_animated_reader}
 
 pub const DEFAULT_SPEED: f64 = 1.0;
 
+const MAX_REDRAW_WAIT: Duration = Duration::from_secs(60 * 60 * 24);
+
 fn apply_speed(duration: Duration, speed: f64) -> Duration {
-    if !speed.is_finite() || speed <= 0.0 {
+    if !speed.is_finite() || speed <= 0.0 || speed == DEFAULT_SPEED || duration.is_zero() {
         return duration;
     }
 
-    Duration::from_nanos((duration.as_nanos() as f64 / speed) as u64)
+    let scaled =
+        Duration::try_from_secs_f64(duration.as_secs_f64() / speed).unwrap_or(Duration::MAX);
+
+    if scaled.is_zero() {
+        Duration::from_nanos(1)
+    } else {
+        scaled
+    }
 }
 
 #[derive(Debug)]
@@ -190,6 +199,12 @@ struct State {
     ended: bool,
 }
 
+struct AdvanceOutcome {
+    new_frame: Option<usize>,
+    last_frame_completed: bool,
+    next_redraw_in: Option<Duration>,
+}
+
 impl State {
     fn sync_pause(&mut self, paused: bool, now: Instant) {
         if paused {
@@ -198,6 +213,106 @@ impl State {
             }
         } else if let Some(elapsed) = self.paused_elapsed.take() {
             self.current.started = now.checked_sub(elapsed).unwrap_or(now);
+        }
+    }
+
+    fn advance(
+        &mut self,
+        frames: &[Frame],
+        now: Instant,
+        speed: f64,
+        looping: bool,
+    ) -> AdvanceOutcome {
+        let last_index = frames.len() - 1;
+
+        if self.ended {
+            if !looping {
+                return AdvanceOutcome {
+                    new_frame: None,
+                    last_frame_completed: false,
+                    next_redraw_in: None,
+                };
+            }
+
+            self.ended = false;
+            self.index = (self.index + 1) % frames.len();
+            self.current = Current::new(frames[self.index].clone(), now);
+
+            return AdvanceOutcome {
+                new_frame: Some(self.index),
+                last_frame_completed: false,
+                next_redraw_in: Some(apply_speed(self.current.frame.delay, speed)),
+            };
+        }
+
+        let mut remaining = now.duration_since(self.current.started);
+        let first_delay = apply_speed(self.current.frame.delay, speed);
+
+        if remaining < first_delay {
+            return AdvanceOutcome {
+                new_frame: None,
+                last_frame_completed: false,
+                next_redraw_in: Some(first_delay - remaining),
+            };
+        }
+
+        let mut index = self.index;
+        let mut completed_last_frame = false;
+
+        if looping {
+            let loop_duration = frames
+                .iter()
+                .map(|frame| apply_speed(frame.delay, speed))
+                .fold(Duration::ZERO, Duration::saturating_add);
+
+            if !loop_duration.is_zero() && remaining >= loop_duration {
+                completed_last_frame = true;
+                let rem_nanos = remaining.as_nanos() % loop_duration.as_nanos();
+                remaining = Duration::new(
+                    (rem_nanos / 1_000_000_000) as u64,
+                    (rem_nanos % 1_000_000_000) as u32,
+                );
+            }
+        }
+
+        for _ in 0..frames.len() {
+            let delay = apply_speed(frames[index].delay, speed);
+            if remaining < delay {
+                break;
+            }
+
+            if index == last_index {
+                completed_last_frame = true;
+
+                if !looping {
+                    let changed = index != self.index;
+                    self.index = index;
+                    self.current = Current::new(frames[index].clone(), now);
+                    self.ended = true;
+
+                    return AdvanceOutcome {
+                        new_frame: changed.then_some(index),
+                        last_frame_completed: true,
+                        next_redraw_in: None,
+                    };
+                }
+            }
+
+            remaining -= delay;
+            index = (index + 1) % frames.len();
+        }
+
+        let started = now.checked_sub(remaining).unwrap_or(now);
+        let next_delay = apply_speed(frames[index].delay, speed);
+        let wait = next_delay.saturating_sub(remaining);
+
+        self.index = index;
+        self.current = Current::new(frames[index].clone(), started);
+
+        AdvanceOutcome {
+            new_frame: Some(index),
+            last_frame_completed: completed_last_frame,
+            next_redraw_in: Some(wait),
         }
     }
 }
@@ -429,47 +544,23 @@ where
         }
 
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let elapsed = now.duration_since(state.current.started);
-            let effective_delay = apply_speed(state.current.frame.delay, self.speed);
+            let outcome = state.advance(&self.frames.frames, *now, self.speed, self.looping);
 
-            if elapsed >= effective_delay {
-                let is_last_frame = state.index == self.frames.frames.len() - 1;
-                let already_ended = state.ended;
-
-                if is_last_frame && !self.looping {
-                    if !state.ended {
-                        state.ended = true;
-
-                        if let Some(f) = &self.on_last_frame {
-                            shell.publish(f());
-                        }
-                    }
-
-                    return;
-                } else {
-                    state.ended = false;
-                }
-
-                state.index = (state.index + 1) % self.frames.frames.len();
-                state.current = Current::new(self.frames.frames[state.index].clone(), *now);
-
+            if let Some(index) = outcome.new_frame {
                 if let Some(f) = &self.on_new_frame {
-                    shell.publish(f(state.index));
+                    shell.publish(f(index));
                 }
+            }
 
-                if is_last_frame && !already_ended {
-                    if let Some(f) = &self.on_last_frame {
-                        shell.publish(f());
-                    }
+            if outcome.last_frame_completed {
+                if let Some(f) = &self.on_last_frame {
+                    shell.publish(f());
                 }
+            }
 
-                let next_delay = apply_speed(state.current.frame.delay, self.speed);
-                if let Some(at) = now.checked_add(next_delay) {
-                    shell.request_redraw_at(window::RedrawRequest::At(at));
-                }
-            } else {
-                let remaining = effective_delay - elapsed;
-                if let Some(at) = now.checked_add(remaining) {
+            if let Some(wait) = outcome.next_redraw_in {
+                let wait = wait.min(MAX_REDRAW_WAIT);
+                if let Some(at) = now.checked_add(wait) {
                     shell.request_redraw_at(window::RedrawRequest::At(at));
                 }
             }
@@ -515,33 +606,49 @@ where
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
-    #[test]
-    fn apply_speed_handles_invalid_values() {
-        let delay = Duration::from_millis(100);
-        assert_eq!(apply_speed(delay, 2.0), Duration::from_millis(50));
-        assert_eq!(apply_speed(delay, 0.5), Duration::from_millis(200));
-        assert_eq!(apply_speed(delay, 0.0), delay);
-        assert_eq!(apply_speed(delay, -1.0), delay);
-        assert_eq!(apply_speed(delay, f64::NAN), delay);
-        assert_eq!(apply_speed(delay, f64::INFINITY), delay);
+    fn test_frames(delays_ms: &[u64]) -> Vec<Frame> {
+        delays_ms
+            .iter()
+            .map(|&ms| Frame {
+                delay: Duration::from_millis(ms),
+                handle: Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
+            })
+            .collect()
+    }
+
+    fn test_state(frames: &[Frame], t0: Instant) -> State {
+        State {
+            first_handle_id: frames[0].handle.id(),
+            index: 0,
+            current: Current::new(frames[0].clone(), t0),
+            paused_elapsed: None,
+            ended: false,
+        }
+    }
+
+    #[test_case(Duration::from_millis(100), DEFAULT_SPEED => Duration::from_millis(100) ; "default_speed")]
+    #[test_case(Duration::from_millis(100), 2.0 => Duration::from_millis(50) ; "double_speed")]
+    #[test_case(Duration::from_millis(100), 0.5 => Duration::from_millis(200) ; "half_speed")]
+    #[test_case(Duration::from_millis(100), 0.0 => Duration::from_millis(100) ; "zero_speed")]
+    #[test_case(Duration::from_millis(100), -1.0 => Duration::from_millis(100) ; "negative_speed")]
+    #[test_case(Duration::from_millis(100), f64::NAN => Duration::from_millis(100) ; "nan_speed")]
+    #[test_case(Duration::from_millis(100), f64::INFINITY => Duration::from_millis(100) ; "infinite_speed")]
+    #[test_case(Duration::from_millis(100), 1e-300 => Duration::MAX ; "tiny_speed_overflow")]
+    #[test_case(Duration::from_millis(100), 1e300 => Duration::from_nanos(1) ; "huge_speed_underflow")]
+    #[test_case(Duration::ZERO, 2.0 => Duration::ZERO ; "zero_duration")]
+    fn apply_speed_handles_invalid_and_extreme_values(delay: Duration, speed: f64) -> Duration {
+        apply_speed(delay, speed)
     }
 
     #[test]
     fn pause_resume_preserves_elapsed_time() {
-        let frame = Frame {
-            delay: Duration::from_millis(100),
-            handle: Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
-        };
+        let frames = test_frames(&[100, 100]);
         let t0 = Instant::now();
-        let mut state = State {
-            first_handle_id: frame.handle.id(),
-            index: 0,
-            current: Current::new(frame, t0),
-            paused_elapsed: None,
-            ended: false,
-        };
+        let mut state = test_state(&frames, t0);
 
         // Pause after 40ms, stay paused for 5s, then resume.
         let t_pause = t0 + Duration::from_millis(40);
@@ -555,5 +662,101 @@ mod tests {
             t_resume.duration_since(state.current.started),
             Duration::from_millis(40)
         );
+    }
+
+    #[test]
+    fn advance_carries_over_overshoot_without_drift() {
+        let frames = test_frames(&[20, 20, 20]);
+        let t0 = Instant::now();
+        let mut state = test_state(&frames, t0);
+
+        // Redraw arrives 13ms late (at 33ms instead of 20ms).
+        let t1 = t0 + Duration::from_millis(33);
+        let outcome = state.advance(&frames, t1, DEFAULT_SPEED, true);
+
+        assert_eq!(state.index, 1);
+        assert_eq!(outcome.new_frame, Some(1));
+        assert!(!outcome.last_frame_completed);
+        assert_eq!(outcome.next_redraw_in, Some(Duration::from_millis(7)));
+        assert_eq!(state.current.started, t0 + Duration::from_millis(20));
+    }
+
+    #[test]
+    fn advance_skips_multiple_frames_at_high_speed() {
+        let frames = test_frames(&[20, 20, 20, 20]);
+        let t0 = Instant::now();
+        let mut state = test_state(&frames, t0);
+
+        // At 4x speed each frame is 5ms; after 17ms we should be 2ms into frame 3.
+        let t1 = t0 + Duration::from_millis(17);
+        let outcome = state.advance(&frames, t1, 4.0, true);
+
+        assert_eq!(state.index, 3);
+        assert_eq!(outcome.new_frame, Some(3));
+        assert!(!outcome.last_frame_completed);
+        assert_eq!(outcome.next_redraw_in, Some(Duration::from_millis(3)));
+    }
+
+    #[test]
+    fn advance_wraps_huge_elapsed_time_when_looping() {
+        let frames = test_frames(&[100, 100, 100]);
+        let t0 = Instant::now();
+        let mut state = test_state(&frames, t0);
+
+        // 1000 full loops (300s) + 140ms -> 40ms into frame 1.
+        let t1 = t0 + Duration::from_secs(300) + Duration::from_millis(140);
+        let outcome = state.advance(&frames, t1, DEFAULT_SPEED, true);
+
+        assert_eq!(state.index, 1);
+        assert_eq!(outcome.new_frame, Some(1));
+        assert!(outcome.last_frame_completed);
+        assert_eq!(outcome.next_redraw_in, Some(Duration::from_millis(60)));
+    }
+
+    #[test]
+    fn advance_stops_on_last_frame_and_resumes_cleanly_when_looping_reenabled() {
+        let frames = test_frames(&[100, 100, 100]);
+        let t0 = Instant::now();
+        let mut state = test_state(&frames, t0);
+
+        // Elapsed exceeds entire animation without looping.
+        let t1 = t0 + Duration::from_millis(500);
+        let outcome = state.advance(&frames, t1, DEFAULT_SPEED, false);
+
+        assert_eq!(state.index, 2);
+        assert!(state.ended);
+        assert_eq!(outcome.new_frame, Some(2));
+        assert!(outcome.last_frame_completed);
+        assert_eq!(outcome.next_redraw_in, None);
+
+        // Subsequent redraws while still non-looping do nothing.
+        let t2 = t1 + Duration::from_secs(5);
+        let idle = state.advance(&frames, t2, DEFAULT_SPEED, false);
+        assert_eq!(idle.new_frame, None);
+        assert!(!idle.last_frame_completed);
+        assert_eq!(idle.next_redraw_in, None);
+
+        // Re-enabling looping after sitting ended for 10s resumes cleanly at frame 0.
+        let t3 = t2 + Duration::from_secs(10);
+        let resumed = state.advance(&frames, t3, DEFAULT_SPEED, true);
+        assert_eq!(state.index, 0);
+        assert!(!state.ended);
+        assert_eq!(resumed.new_frame, Some(0));
+        assert!(!resumed.last_frame_completed);
+        assert_eq!(resumed.next_redraw_in, Some(Duration::from_millis(100)));
+        assert_eq!(state.current.started, t3);
+    }
+
+    #[test]
+    fn tiny_speed_still_schedules_valid_redraw() {
+        let frames = test_frames(&[100, 100]);
+        let t0 = Instant::now();
+        let mut state = test_state(&frames, t0);
+
+        let t1 = t0 + Duration::from_millis(16);
+        let outcome = state.advance(&frames, t1, 1e-20, true);
+        let wait = outcome.next_redraw_in.unwrap().min(MAX_REDRAW_WAIT);
+
+        assert!(t1.checked_add(wait).is_some());
     }
 }
