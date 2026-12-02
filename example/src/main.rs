@@ -32,16 +32,39 @@ impl From<Speed> for f64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sample {
+    Gif,
+    Apng,
+    WebP,
+    Jxl,
+}
+
+impl std::fmt::Display for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Gif => "GIF",
+            Self::Apng => "APNG",
+            Self::WebP => "WebP",
+            Self::Jxl => "JXL",
+        };
+        label.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Message {
-    Loaded(Result<moving_picture::Frames, moving_picture::Error>),
+    Loaded(
+        Sample,
+        Result<moving_picture::Frames, moving_picture::Error>,
+    ),
     ToggledPause,
     ToggledLoop,
     SetSpeed(Speed),
     NewFrame(usize),
     LastFrame,
     Seeked(usize),
-    Kind(moving_picture::Kind),
+    Sample(Sample),
 }
 
 struct App {
@@ -52,7 +75,7 @@ struct App {
     paused: bool,
     looping: bool,
     frame_index: usize,
-    kind: moving_picture::Kind,
+    sample: Sample,
     speed: Speed,
 }
 
@@ -66,7 +89,7 @@ impl Default for App {
             paused: false,
             looping: true,
             frame_index: 0,
-            kind: moving_picture::Kind::Gif,
+            sample: Sample::Gif,
             speed: Speed(moving_picture::DEFAULT_SPEED),
         }
     }
@@ -83,14 +106,14 @@ impl App {
         (
             App::default(),
             Task::batch([
-                moving_picture::Frames::load_from_path(gif, moving_picture::Kind::Gif)
-                    .map(Message::Loaded),
-                moving_picture::Frames::load_from_path(apng, moving_picture::Kind::Apng)
-                    .map(Message::Loaded),
-                moving_picture::Frames::load_from_path(webp, moving_picture::Kind::WebP)
-                    .map(Message::Loaded),
-                moving_picture::Frames::load_from_path(jxl, moving_picture::Kind::Jxl)
-                    .map(Message::Loaded),
+                moving_picture::Frames::load_from_path(gif)
+                    .map(|res| Message::Loaded(Sample::Gif, res)),
+                moving_picture::Frames::load_from_path(apng)
+                    .map(|res| Message::Loaded(Sample::Apng, res)),
+                moving_picture::Frames::load_from_path(webp)
+                    .map(|res| Message::Loaded(Sample::WebP, res)),
+                moving_picture::Frames::load_from_path(jxl)
+                    .map(|res| Message::Loaded(Sample::Jxl, res)),
             ]),
         )
     }
@@ -101,19 +124,19 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Loaded(frames) => {
+            Message::Loaded(sample, frames) => {
                 if let Ok(frames) = frames {
-                    match frames.kind() {
-                        moving_picture::Kind::Apng => {
+                    match sample {
+                        Sample::Apng => {
                             self.apng = Some(frames);
                         }
-                        moving_picture::Kind::Gif => {
+                        Sample::Gif => {
                             self.gif = Some(frames);
                         }
-                        moving_picture::Kind::Jxl => {
+                        Sample::Jxl => {
                             self.jxl = Some(frames);
                         }
-                        moving_picture::Kind::WebP => {
+                        Sample::WebP => {
                             self.webp = Some(frames);
                         }
                     }
@@ -137,26 +160,26 @@ impl App {
             Message::Seeked(index) => {
                 self.frame_index = index;
 
-                let frames = match self.kind {
-                    moving_picture::Kind::Apng => self.apng.as_ref(),
-                    moving_picture::Kind::Gif => self.gif.as_ref(),
-                    moving_picture::Kind::Jxl => self.jxl.as_ref(),
-                    moving_picture::Kind::WebP => self.webp.as_ref(),
+                let frames = match self.sample {
+                    Sample::Apng => self.apng.as_ref(),
+                    Sample::Gif => self.gif.as_ref(),
+                    Sample::Jxl => self.jxl.as_ref(),
+                    Sample::WebP => self.webp.as_ref(),
                 };
 
                 if let Some(frames) = frames {
                     frames.seek(moving_picture::Position::Frame(index));
                 }
             }
-            Message::Kind(kind) => {
-                self.kind = kind;
+            Message::Sample(sample) => {
+                self.sample = sample;
                 self.frame_index = 0;
 
-                let frames = match kind {
-                    moving_picture::Kind::Apng => self.apng.as_mut(),
-                    moving_picture::Kind::Gif => self.gif.as_mut(),
-                    moving_picture::Kind::Jxl => self.jxl.as_mut(),
-                    moving_picture::Kind::WebP => self.webp.as_mut(),
+                let frames = match sample {
+                    Sample::Apng => self.apng.as_mut(),
+                    Sample::Gif => self.gif.as_mut(),
+                    Sample::Jxl => self.jxl.as_mut(),
+                    Sample::WebP => self.webp.as_mut(),
                 };
 
                 if let Some(frames) = frames {
@@ -169,11 +192,11 @@ impl App {
     }
 
     fn view(&self) -> Element<Message> {
-        let frames = match self.kind {
-            moving_picture::Kind::Apng => self.apng.as_ref(),
-            moving_picture::Kind::Gif => self.gif.as_ref(),
-            moving_picture::Kind::Jxl => self.jxl.as_ref(),
-            moving_picture::Kind::WebP => self.webp.as_ref(),
+        let frames = match self.sample {
+            Sample::Apng => self.apng.as_ref(),
+            Sample::Gif => self.gif.as_ref(),
+            Sample::Jxl => self.jxl.as_ref(),
+            Sample::WebP => self.webp.as_ref(),
         };
 
         if let Some(frames) = frames {
@@ -190,14 +213,9 @@ impl App {
             column![
                 row![
                     pick_list(
-                        vec![
-                            moving_picture::Kind::Gif,
-                            moving_picture::Kind::Apng,
-                            moving_picture::Kind::WebP,
-                            moving_picture::Kind::Jxl,
-                        ],
-                        Some(self.kind),
-                        Message::Kind
+                        vec![Sample::Gif, Sample::Apng, Sample::WebP, Sample::Jxl],
+                        Some(self.sample),
+                        Message::Sample
                     ),
                     pick_list(
                         vec![Speed(0.5), Speed(moving_picture::DEFAULT_SPEED), Speed(2.0)],

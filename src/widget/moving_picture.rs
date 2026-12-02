@@ -19,7 +19,7 @@ use iced_widget::core::{
 };
 use image::{
     codecs::{gif, png, webp},
-    AnimationDecoder, ImageDecoder,
+    AnimationDecoder,
 };
 
 #[cfg(not(feature = "tokio"))]
@@ -39,27 +39,75 @@ pub enum Position {
     Time(Duration),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Kind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
     Apng,
     Gif,
-    #[cfg(feature = "jxl")]
     Jxl,
     WebP,
 }
 
-impl std::fmt::Display for Kind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let label = match self {
+impl Format {
+    fn detect(bytes: &[u8]) -> Option<Self> {
+        match infer::get(bytes)?.mime_type() {
+            "image/png" => Some(Self::Apng),
+            "image/gif" => Some(Self::Gif),
+            "image/jxl" => Some(Self::Jxl),
+            "image/webp" => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
             Self::Apng => "APNG",
             Self::Gif => "GIF",
-            #[cfg(feature = "jxl")]
             Self::Jxl => "JXL",
             Self::WebP => "WebP",
-        };
-
-        label.fmt(f)
+        }
     }
+}
+
+/// Checks whether the file at `path` is a supported animated image without decoding the full animation.
+pub fn is_animated_path(path: impl AsRef<Path>) -> Result<bool, Error> {
+    let file = std::fs::File::open(path)?;
+    is_animated_reader(io::BufReader::new(file))
+}
+
+/// Checks whether `reader` contains a supported animated image without decoding the full animation.
+pub fn is_animated_reader<R: io::BufRead + io::Seek>(mut reader: R) -> Result<bool, Error> {
+    let start = reader.stream_position()?;
+    let mut header = [0u8; 64];
+    let mut read = 0;
+    while read < header.len() {
+        match reader.read(&mut header[read..])? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    reader.seek(io::SeekFrom::Start(start))?;
+
+    match Format::detect(&header[..read]) {
+        Some(Format::Apng) => Ok(png::PngDecoder::new(reader)?.is_apng()?),
+        Some(Format::Gif) => {
+            let decoder = gif::GifDecoder::new(reader)?;
+            let mut frames = decoder.into_frames();
+            let first = frames.next().transpose()?;
+            let second = frames.next().transpose()?;
+            Ok(first.is_some() && second.is_some())
+        }
+        #[cfg(feature = "jxl")]
+        Some(Format::Jxl) => is_animated_jxl(reader),
+        #[cfg(not(feature = "jxl"))]
+        Some(Format::Jxl) => Ok(false),
+        Some(Format::WebP) => Ok(webp::WebPDecoder::new(reader)?.has_animation()),
+        None => Ok(false),
+    }
+}
+
+/// Checks whether `bytes` contains a supported animated image without decoding the full animation.
+pub fn is_animated_bytes(bytes: &[u8]) -> Result<bool, Error> {
+    is_animated_reader(io::Cursor::new(bytes))
 }
 
 /// Error loading or decoding an image
@@ -92,14 +140,12 @@ pub struct Frames {
     first: Frame,
     #[ignored(Debug)]
     frames: Vec<Frame>,
-    total_bytes: u64,
-    kind: Kind,
     pending_seek: Mutex<Option<usize>>,
 }
 
 impl Frames {
     /// Load [`Frames`] from the supplied path
-    pub fn load_from_path(path: impl AsRef<Path>, kind: Kind) -> Task<Result<Frames, Error>> {
+    pub fn load_from_path(path: impl AsRef<Path>) -> Task<Result<Frames, Error>> {
         #[cfg(feature = "tokio")]
         use tokio::fs::File;
         #[cfg(feature = "tokio")]
@@ -115,14 +161,14 @@ impl Frames {
         let f = async move {
             let reader = BufReader::new(File::open(path).await?);
 
-            Self::from_reader(reader, kind).await
+            Self::from_reader(reader).await
         };
 
         Task::perform(f, std::convert::identity)
     }
 
     /// Decode [`Frames`] from the supplied async reader
-    pub async fn from_reader<R: AsyncRead>(reader: R, kind: Kind) -> Result<Self, Error> {
+    pub async fn from_reader<R: AsyncRead>(reader: R) -> Result<Self, Error> {
         use iced_futures::futures::pin_mut;
 
         pin_mut!(reader);
@@ -131,36 +177,50 @@ impl Frames {
 
         reader.read_to_end(&mut bytes).await?;
 
-        Self::from_bytes(bytes, kind)
+        Self::from_bytes(bytes)
     }
 
     /// Decode [`Frames`] from the supplied bytes
-    pub fn from_bytes(bytes: Vec<u8>, kind: Kind) -> Result<Self, Error> {
-        let (total_bytes, frames) = match kind {
-            Kind::Apng => {
-                let decoder = png::PngDecoder::new(io::Cursor::new(bytes))?;
-                let total_bytes = decoder.total_bytes();
-                let frames = decoder
-                    .apng()?
-                    .into_frames()
-                    .map(|result| result.map(Frame::from))
-                    .collect::<Result<Vec<_>, _>>()?;
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
+        let Some(format) = Format::detect(&bytes) else {
+            let hint = match infer::get(&bytes) {
+                Some(kind) => image::error::ImageFormatHint::Name(kind.mime_type().into()),
+                None => image::error::ImageFormatHint::Unknown,
+            };
+            return Err(image::ImageError::Unsupported(
+                image::error::UnsupportedError::from_format_and_kind(
+                    hint.clone(),
+                    image::error::UnsupportedErrorKind::Format(hint),
+                ),
+            )
+            .into());
+        };
 
-                (total_bytes, frames)
-            }
-            Kind::Gif => {
-                let decoder = gif::GifDecoder::new(io::Cursor::new(bytes))?;
-                let total_bytes = decoder.total_bytes();
-                let frames = decoder
-                    .into_frames()
-                    .map(|result| result.map(Frame::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                (total_bytes, frames)
-            }
+        let frames = match format {
+            Format::Apng => png::PngDecoder::new(io::Cursor::new(bytes))?
+                .apng()?
+                .into_frames()
+                .map(|result| result.map(Frame::from))
+                .collect::<Result<Vec<_>, _>>()?,
+            Format::Gif => gif::GifDecoder::new(io::Cursor::new(bytes))?
+                .into_frames()
+                .map(|result| result.map(Frame::from))
+                .collect::<Result<Vec<_>, _>>()?,
             #[cfg(feature = "jxl")]
-            Kind::Jxl => decode_jxl(bytes)?,
-            Kind::WebP => {
+            Format::Jxl => decode_jxl(bytes)?,
+            #[cfg(not(feature = "jxl"))]
+            Format::Jxl => {
+                return Err(image::ImageError::Unsupported(
+                    image::error::UnsupportedError::from_format_and_kind(
+                        image::error::ImageFormatHint::Name("JXL".into()),
+                        image::error::UnsupportedErrorKind::GenericFeature(
+                            "JXL support requires the 'jxl' feature".into(),
+                        ),
+                    ),
+                )
+                .into());
+            }
+            Format::WebP => {
                 let mut decoder = webp::WebPDecoder::new(io::Cursor::new(bytes))?;
                 if decoder.has_animation() {
                     // `image-webp` defaults `background_color` to `None`, which skips clearing
@@ -168,20 +228,17 @@ impl Frames {
                     // transparent.
                     decoder.set_background_color(image::Rgba([0, 0, 0, 0]))?;
                 }
-                let total_bytes = decoder.total_bytes();
-                let frames = decoder
+                decoder
                     .into_frames()
                     .map(|result| result.map(Frame::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                (total_bytes, frames)
+                    .collect::<Result<Vec<_>, _>>()?
             }
         };
 
         let Some(first) = frames.first().cloned() else {
             return Err(
                 image::ImageError::Decoding(image::error::DecodingError::new(
-                    image::error::ImageFormatHint::Name(kind.to_string()),
+                    image::error::ImageFormatHint::Name(format.name().into()),
                     "Image contains no frames",
                 ))
                 .into(),
@@ -189,17 +246,10 @@ impl Frames {
         };
 
         Ok(Frames {
-            total_bytes,
             first,
             frames,
-            kind,
             pending_seek: Mutex::new(None),
         })
-    }
-
-    /// Returns the type of image.
-    pub fn kind(&self) -> Kind {
-        self.kind
     }
 
     /// Returns the total number of frames.
@@ -262,8 +312,6 @@ impl Clone for Frames {
         Self {
             first: self.first.clone(),
             frames: self.frames.clone(),
-            total_bytes: self.total_bytes,
-            kind: self.kind,
             pending_seek: Mutex::new(None),
         }
     }
@@ -288,21 +336,60 @@ impl From<image::Frame> for Frame {
 }
 
 #[cfg(feature = "jxl")]
-fn decode_jxl(bytes: Vec<u8>) -> Result<(u64, Vec<Frame>), Error> {
-    let decode_err = |err: Box<dyn std::error::Error + Send + Sync>| -> Error {
-        image::ImageError::Decoding(image::error::DecodingError::new(
-            image::error::ImageFormatHint::Name("JXL".into()),
-            err,
-        ))
-        .into()
+fn jxl_decode_err(err: Box<dyn std::error::Error + Send + Sync>) -> Error {
+    image::ImageError::Decoding(image::error::DecodingError::new(
+        image::error::ImageFormatHint::Name("JXL".into()),
+        err,
+    ))
+    .into()
+}
+
+#[cfg(feature = "jxl")]
+fn is_animated_jxl<R: io::Read>(mut reader: R) -> Result<bool, Error> {
+    let mut uninit = jxl_oxide::JxlImage::builder().build_uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut valid = 0;
+
+    let image = loop {
+        if valid == buf.len() {
+            buf.resize(buf.len() * 2, 0);
+        }
+        let count = reader.read(&mut buf[valid..])?;
+        if count == 0 {
+            return Err(jxl_decode_err(
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "reader ended before parsing image header",
+                )
+                .into(),
+            ));
+        }
+        valid += count;
+        let consumed = uninit.feed_bytes(&buf[..valid]).map_err(jxl_decode_err)?;
+        buf.copy_within(consumed..valid, 0);
+        valid -= consumed;
+
+        match uninit.try_init().map_err(jxl_decode_err)? {
+            jxl_oxide::InitializeResult::NeedMoreData(next) => {
+                uninit = next;
+            }
+            jxl_oxide::InitializeResult::Initialized(image) => {
+                break image;
+            }
+        }
     };
 
+    Ok(image.image_header().metadata.animation.is_some())
+}
+
+#[cfg(feature = "jxl")]
+fn decode_jxl(bytes: Vec<u8>) -> Result<Vec<Frame>, Error> {
     let mut decoder = jxl_oxide::JxlImage::builder()
         .read(io::Cursor::new(bytes))
-        .map_err(decode_err)?;
+        .map_err(jxl_decode_err)?;
 
     let Some(animation) = &decoder.image_header().metadata.animation else {
-        return Ok((0, Vec::new()));
+        return Ok(Vec::new());
     };
     let secs_per_tick = f64::from(animation.tps_denominator) / f64::from(animation.tps_numerator);
 
@@ -318,12 +405,11 @@ fn decode_jxl(bytes: Vec<u8>) -> Result<(u64, Vec<Frame>), Error> {
         jxl_oxide::RenderingIntent::Relative,
     ));
 
-    let total_bytes = u64::from(decoder.width()) * u64::from(decoder.height()) * 4;
     let keyframe_count = decoder.num_loaded_keyframes();
     let mut frames = Vec::with_capacity(keyframe_count);
 
     for idx in 0..keyframe_count {
-        let render = decoder.render_frame(idx).map_err(decode_err)?;
+        let render = decoder.render_frame(idx).map_err(jxl_decode_err)?;
         let delay = Duration::from_secs_f64(f64::from(render.duration()) * secs_per_tick);
 
         let mut stream = render.stream();
@@ -345,7 +431,7 @@ fn decode_jxl(bytes: Vec<u8>) -> Result<(u64, Vec<Frame>), Error> {
                 rgba
             }
             _ => {
-                return Err(decode_err(
+                return Err(jxl_decode_err(
                     format!("Unsupported JXL channel count: {channels}").into(),
                 ));
             }
@@ -371,14 +457,13 @@ fn decode_jxl(bytes: Vec<u8>) -> Result<(u64, Vec<Frame>), Error> {
         frames.push(Frame { delay, handle });
     }
 
-    Ok((total_bytes, frames))
+    Ok(frames)
 }
 
 struct State {
+    first_handle_id: iced_image::Id,
     index: usize,
     current: Current,
-    total_bytes: u64,
-    kind: Kind,
     ended: bool,
 }
 
@@ -528,10 +613,9 @@ where
 
     fn state(&self) -> tree::State {
         tree::State::new(State {
+            first_handle_id: self.frames.first.handle.id(),
             index: 0,
             current: self.frames.first.clone().into(),
-            total_bytes: self.frames.total_bytes,
-            kind: self.frames.kind,
             ended: false,
         })
     }
@@ -539,15 +623,11 @@ where
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<State>();
 
-        // Reset state if new Frames is used w/ same state tree.
-        //
-        // Total bytes and kind should be a good enough proxy for it changing.
-        if state.total_bytes != self.frames.total_bytes || state.kind != self.frames.kind {
+        if state.first_handle_id != self.frames.first.handle.id() {
             *state = State {
+                first_handle_id: self.frames.first.handle.id(),
                 index: 0,
                 current: self.frames.first.clone().into(),
-                total_bytes: self.frames.total_bytes,
-                kind: self.frames.kind,
                 ended: false,
             };
         }
@@ -726,29 +806,68 @@ where
 mod tests {
     use std::path::PathBuf;
 
+    use image::ImageEncoder;
+
     use super::*;
 
-    fn asset_bytes(name: &str) -> Vec<u8> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    fn asset_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
-            .join(name);
-        std::fs::read(path).unwrap()
+            .join(name)
+    }
+
+    fn asset_bytes(name: &str) -> Vec<u8> {
+        std::fs::read(asset_path(name)).unwrap()
+    }
+
+    fn static_png_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        png::PngEncoder::new(&mut bytes)
+            .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        bytes
+    }
+
+    fn static_gif_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = gif::GifEncoder::new(&mut bytes);
+            encoder
+                .encode(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        bytes
+    }
+
+    fn static_webp_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        webp::WebPEncoder::new_lossless(&mut bytes)
+            .encode(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        bytes
+    }
+
+    fn static_jxl_bytes() -> Vec<u8> {
+        // Minimal valid static JPEG XL codestream.
+        vec![
+            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38,
+            0x41, 0x3c, 0xb6, 0x3a, 0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a,
+            0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
+        ]
     }
 
     #[test]
     fn decode_apng() {
-        let frames = Frames::from_bytes(asset_bytes("3d2.png"), Kind::Apng).unwrap();
+        let frames = Frames::from_bytes(asset_bytes("3d2.png")).unwrap();
 
-        assert_eq!(frames.kind(), Kind::Apng);
         assert_eq!(frames.len(), 80);
         assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
     }
 
     #[test]
     fn decode_gif() {
-        let frames = Frames::from_bytes(asset_bytes("rust-lang-ferris.gif"), Kind::Gif).unwrap();
+        let frames = Frames::from_bytes(asset_bytes("rust-lang-ferris.gif")).unwrap();
 
-        assert_eq!(frames.kind(), Kind::Gif);
         assert!(frames.len() > 1);
         assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
     }
@@ -756,19 +875,23 @@ mod tests {
     #[test]
     #[cfg(feature = "jxl")]
     fn decode_jxl() {
-        let frames = Frames::from_bytes(asset_bytes("animation_icos4d.jxl"), Kind::Jxl).unwrap();
+        let frames = Frames::from_bytes(asset_bytes("animation_icos4d.jxl")).unwrap();
 
-        assert_eq!(frames.kind(), Kind::Jxl);
         assert!(frames.len() > 1);
         assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
     }
 
     #[test]
-    fn decode_webp() {
-        let frames =
-            Frames::from_bytes(asset_bytes("bouncing-beach-ball.webp"), Kind::WebP).unwrap();
+    #[cfg(not(feature = "jxl"))]
+    fn jxl_without_feature_returns_error() {
+        let err = Frames::from_bytes(asset_bytes("animation_icos4d.jxl")).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
+    }
 
-        assert_eq!(frames.kind(), Kind::WebP);
+    #[test]
+    fn decode_webp() {
+        let frames = Frames::from_bytes(asset_bytes("bouncing-beach-ball.webp")).unwrap();
+
         assert_eq!(frames.len(), 20);
         assert!(frames.duration(DEFAULT_SPEED) > Duration::ZERO);
 
@@ -794,28 +917,49 @@ mod tests {
     }
 
     #[test]
+    fn static_png_returns_error() {
+        let err = Frames::from_bytes(static_png_bytes()).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
+    }
+
+    #[test]
     #[cfg(feature = "jxl")]
     fn static_jxl_returns_error() {
-        // Minimal valid static JPEG XL codestream.
-        let bytes = vec![
-            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38,
-            0x41, 0x3c, 0xb6, 0x3a, 0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a,
-            0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
-        ];
-
-        let err = Frames::from_bytes(bytes, Kind::Jxl).unwrap_err();
+        let err = Frames::from_bytes(static_jxl_bytes()).unwrap_err();
         assert!(matches!(err, Error::Image(_)));
     }
 
     #[test]
     fn static_webp_returns_error() {
-        let mut bytes = Vec::new();
-        let encoder = webp::WebPEncoder::new_lossless(&mut bytes);
-        encoder
-            .encode(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-            .unwrap();
-
-        let err = Frames::from_bytes(bytes, Kind::WebP).unwrap_err();
+        let err = Frames::from_bytes(static_webp_bytes()).unwrap_err();
         assert!(matches!(err, Error::Image(_)));
+    }
+
+    #[test]
+    fn unsupported_format_returns_error() {
+        let err = Frames::from_bytes(b"not an image".to_vec()).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
+    }
+
+    #[test]
+    fn probe_animated_assets() {
+        assert!(is_animated_path(asset_path("3d2.png")).unwrap());
+        assert!(is_animated_path(asset_path("rust-lang-ferris.gif")).unwrap());
+        assert!(is_animated_path(asset_path("bouncing-beach-ball.webp")).unwrap());
+
+        #[cfg(feature = "jxl")]
+        assert!(is_animated_path(asset_path("animation_icos4d.jxl")).unwrap());
+        #[cfg(not(feature = "jxl"))]
+        assert!(!is_animated_path(asset_path("animation_icos4d.jxl")).unwrap());
+    }
+
+    #[test]
+    fn probe_static_and_unknown() {
+        assert!(!is_animated_bytes(&static_png_bytes()).unwrap());
+        assert!(!is_animated_bytes(&static_gif_bytes()).unwrap());
+        assert!(!is_animated_bytes(&static_webp_bytes()).unwrap());
+        assert!(!is_animated_bytes(&static_jxl_bytes()).unwrap());
+        assert!(!is_animated_bytes(b"not an image").unwrap());
+        assert!(!is_animated_bytes(b"").unwrap());
     }
 }

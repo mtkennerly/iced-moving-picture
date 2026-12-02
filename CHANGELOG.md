@@ -1,8 +1,12 @@
 ## Unreleased
 
+* Changed:
+  * Removed `Kind` and `Frames::kind()` in favor of automatic format detection.
 * Added:
-  * Support for animated WebP (`Kind::WebP`).
-  * Support for animated JPEG XL (`Kind::Jxl`, behind the `jxl` feature).
+  * Support for animated WebP.
+  * Support for animated JPEG XL (behind the `jxl` feature).
+  * `is_animated_path`, `is_animated_reader`, and `is_animated_bytes`
+    to check whether an image is a supported animation.
 
 ## v0.3.1 (2026-11-15)
 
