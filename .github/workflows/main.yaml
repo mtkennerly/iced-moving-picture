@@ -18,5 +18,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- --deny warnings
       - run: cargo clippy --no-default-features --all-targets -- --deny warnings
       - run: cargo clippy --no-default-features --features tokio --all-targets -- --deny warnings
-      - run: cargo test --workspace
+      - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo test --lib
       - run: cargo test --workspace --all-features

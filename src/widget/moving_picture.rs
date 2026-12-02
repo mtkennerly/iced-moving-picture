@@ -87,6 +87,23 @@ pub struct Frames {
     seek: Mutex<SeekState>,
 }
 
+async fn decode_bytes_offload(bytes: Vec<u8>) -> Result<Frames, Error> {
+    #[cfg(feature = "tokio")]
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return handle
+            .spawn_blocking(move || Frames::from_bytes(bytes))
+            .await
+            .map_err(std::io::Error::other)?;
+    }
+
+    let (tx, rx) = iced_futures::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(Frames::from_bytes(bytes));
+    });
+
+    rx.await.map_err(std::io::Error::other)?
+}
+
 impl Frames {
     /// Load [`Frames`] from the supplied path
     #[cfg(any(feature = "async-fs", feature = "tokio"))]
@@ -105,7 +122,7 @@ impl Frames {
             #[cfg(all(feature = "tokio", not(feature = "async-fs")))]
             let bytes = tokio::fs::read(path).await?;
 
-            Self::from_bytes(bytes)
+            decode_bytes_offload(bytes).await
         };
 
         Task::perform(f, std::convert::identity)
@@ -117,7 +134,7 @@ impl Frames {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
 
-        Self::from_bytes(bytes)
+        decode_bytes_offload(bytes).await
     }
 
     /// Decode [`Frames`] from the supplied bytes
@@ -143,12 +160,7 @@ impl Frames {
     /// Returns the total duration of a single loop through all frames.
     /// If you haven't customized the playback speed, pass [`DEFAULT_SPEED`].
     pub fn duration(&self, speed: f64) -> Duration {
-        let total = self
-            .frames
-            .iter()
-            .map(|frame| frame.delay)
-            .sum::<Duration>();
-        apply_speed(total, speed)
+        self.duration_at(self.frames.len(), speed)
     }
 
     /// Returns the elapsed duration at the start of the given frame.
@@ -159,7 +171,7 @@ impl Frames {
             .iter()
             .take(index)
             .map(|frame| frame.delay)
-            .sum::<Duration>();
+            .fold(Duration::ZERO, Duration::saturating_add);
         apply_speed(total, speed)
     }
 
@@ -435,7 +447,7 @@ impl<'a, Message> MovingPicture<'a, Message> {
         self
     }
 
-    /// Sets the [`ContentFit`] of the [`Image`].
+    /// Sets the [`ContentFit`] of the [`MovingPicture`].
     ///
     /// Defaults to [`ContentFit::Contain`]
     pub fn content_fit(mut self, content_fit: ContentFit) -> Self {
@@ -443,25 +455,25 @@ impl<'a, Message> MovingPicture<'a, Message> {
         self
     }
 
-    /// Sets the [`FilterMethod`] of the [`Image`].
+    /// Sets the [`FilterMethod`] of the [`MovingPicture`].
     pub fn filter_method(mut self, filter_method: FilterMethod) -> Self {
         self.filter_method = filter_method;
         self
     }
 
-    /// Applies the given [`Rotation`] to the [`Image`].
+    /// Applies the given [`Rotation`] to the [`MovingPicture`].
     pub fn rotation(mut self, rotation: impl Into<Rotation>) -> Self {
         self.rotation = rotation.into();
         self
     }
 
-    /// Sets the [`Radius`] of the [`Image`].
+    /// Sets the [`Radius`] of the [`MovingPicture`].
     pub fn border_radius(mut self, radius: Radius) -> Self {
         self.border_radius = radius;
         self
     }
 
-    /// Sets the opacity of the [`Image`].
+    /// Sets the opacity of the [`MovingPicture`].
     ///
     /// It should be in the [0.0, 1.0] range—`0.0` meaning completely transparent,
     /// and `1.0` meaning completely opaque.
@@ -905,5 +917,37 @@ mod tests {
             SeekOutcome::None
         );
         assert_eq!(remounted_state.index, 0);
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(val) => return val,
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn from_reader_decodes_async() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("rust-lang-ferris.gif");
+        let bytes = std::fs::read(path).unwrap();
+        let reader = iced_futures::futures::io::Cursor::new(bytes);
+
+        let frames = block_on(Frames::from_reader(reader)).unwrap();
+        assert!(frames.len() > 1);
     }
 }

@@ -89,12 +89,18 @@ impl Format {
 }
 
 /// Checks whether the file at `path` is a supported animated image without decoding the full animation.
+///
+/// Note: when the `avif` feature is enabled, probing an AVIF file currently reads the file into
+/// memory because `av1oxide` parses from `&[u8]`.
 pub fn is_animated_path(path: impl AsRef<Path>) -> Result<bool, Error> {
     let file = std::fs::File::open(path)?;
     is_animated_reader(io::BufReader::new(file))
 }
 
 /// Checks whether `reader` contains a supported animated image without decoding the full animation.
+///
+/// Note: when the `avif` feature is enabled, probing an AVIF stream currently reads it to EOF
+/// because `av1oxide` parses from `&[u8]`.
 pub fn is_animated_reader<R: io::BufRead + io::Seek>(mut reader: R) -> Result<bool, Error> {
     let start = reader.stream_position()?;
     let mut header = [0u8; 64];
@@ -108,23 +114,23 @@ pub fn is_animated_reader<R: io::BufRead + io::Seek>(mut reader: R) -> Result<bo
     reader.seek(io::SeekFrom::Start(start))?;
 
     match Format::detect(&header[..read]) {
-        Some(Format::Apng) => Ok(png::PngDecoder::new(reader)?.is_apng()?),
+        Some(Format::Apng) => {
+            let decoder = png::PngDecoder::new(reader)?;
+            Ok(decoder.is_apng()? && has_multiple_frames(decoder.apng()?)?)
+        }
         #[cfg(feature = "avif")]
         Some(Format::Avif) => avif::is_animated(reader),
         #[cfg(not(feature = "avif"))]
         Some(Format::Avif) => Ok(false),
-        Some(Format::Gif) => {
-            let decoder = gif::GifDecoder::new(reader)?;
-            let mut frames = decoder.into_frames();
-            let first = frames.next().transpose()?;
-            let second = frames.next().transpose()?;
-            Ok(first.is_some() && second.is_some())
-        }
+        Some(Format::Gif) => Ok(has_multiple_frames(gif::GifDecoder::new(reader)?)?),
         #[cfg(feature = "jxl")]
         Some(Format::Jxl) => jxl::is_animated(reader),
         #[cfg(not(feature = "jxl"))]
         Some(Format::Jxl) => Ok(false),
-        Some(Format::WebP) => Ok(webp::WebPDecoder::new(reader)?.has_animation()),
+        Some(Format::WebP) => {
+            let decoder = webp::WebPDecoder::new(reader)?;
+            Ok(decoder.has_animation() && has_multiple_frames(decoder)?)
+        }
         None => Ok(false),
     }
 }
@@ -187,6 +193,11 @@ pub(crate) fn frames(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
     }
 
     Ok(frames)
+}
+
+fn has_multiple_frames<'a>(decoder: impl AnimationDecoder<'a>) -> Result<bool, image::ImageError> {
+    let mut frames = decoder.into_frames();
+    Ok(frames.next().transpose()?.is_some() && frames.next().transpose()?.is_some())
 }
 
 fn collect_frames<'a>(
@@ -277,27 +288,42 @@ mod jxl {
     use super::{normalize_delay, unpremultiply_rgba8, Error, Format, Frame};
 
     pub(super) fn is_animated<R: io::Read>(mut reader: R) -> Result<bool, Error> {
+        fn read_more(
+            reader: &mut impl io::Read,
+            buf: &mut Vec<u8>,
+            valid: &mut usize,
+        ) -> io::Result<usize> {
+            if *valid == buf.len() {
+                buf.resize(buf.len() * 2, 0);
+            }
+            let count = reader.read(&mut buf[*valid..])?;
+            *valid += count;
+            Ok(count)
+        }
+
+        fn feed(
+            buf: &mut [u8],
+            valid: &mut usize,
+            f: impl FnOnce(&[u8]) -> jxl_oxide::Result<usize>,
+        ) -> Result<(), Error> {
+            let consumed = f(&buf[..*valid]).map_err(|err| Format::Jxl.error(err))?;
+            buf.copy_within(consumed..*valid, 0);
+            *valid -= consumed;
+            Ok(())
+        }
+
         let mut uninit = jxl_oxide::JxlImage::builder().build_uninit();
         let mut buf = vec![0u8; 4096];
         let mut valid = 0;
 
-        let image = loop {
-            if valid == buf.len() {
-                buf.resize(buf.len() * 2, 0);
-            }
-            let count = reader.read(&mut buf[valid..])?;
-            if count == 0 {
+        let mut image = loop {
+            if read_more(&mut reader, &mut buf, &mut valid)? == 0 {
                 return Err(Format::Jxl.error(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "reader ended before parsing image header",
                 )));
             }
-            valid += count;
-            let consumed = uninit
-                .feed_bytes(&buf[..valid])
-                .map_err(|err| Format::Jxl.error(err))?;
-            buf.copy_within(consumed..valid, 0);
-            valid -= consumed;
+            feed(&mut buf, &mut valid, |data| uninit.feed_bytes(data))?;
 
             match uninit.try_init().map_err(|err| Format::Jxl.error(err))? {
                 jxl_oxide::InitializeResult::NeedMoreData(next) => {
@@ -309,7 +335,22 @@ mod jxl {
             }
         };
 
-        Ok(image.image_header().metadata.animation.is_some())
+        if image.image_header().metadata.animation.is_none() {
+            return Ok(false);
+        }
+
+        if valid > 0 {
+            feed(&mut buf, &mut valid, |data| image.feed_bytes(data))?;
+        }
+
+        while !image.is_loading_done() && image.num_loaded_keyframes() < 2 {
+            if read_more(&mut reader, &mut buf, &mut valid)? == 0 {
+                break;
+            }
+            feed(&mut buf, &mut valid, |data| image.feed_bytes(data))?;
+        }
+
+        Ok(image.num_loaded_keyframes() >= 2)
     }
 
     pub(super) fn frames(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
@@ -352,29 +393,32 @@ mod jxl {
             let width = stream.width();
             let height = stream.height();
             let channels = stream.channels() as usize;
-            let pixel_count = width as usize * height as usize;
+            let (raw_len, rgba_len) = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| Some((pixels.checked_mul(channels)?, pixels.checked_mul(4)?)))
+                .ok_or_else(|| Format::Jxl.error("Image dimensions overflow"))?;
 
-            let mut raw = vec![0u8; pixel_count * channels];
+            let mut raw = vec![0u8; raw_len];
             stream.write_to_buffer(&mut raw);
 
             let mut rgba = match channels {
                 4 => raw,
                 3 => {
-                    let mut rgba = Vec::with_capacity(pixel_count * 4);
+                    let mut rgba = Vec::with_capacity(rgba_len);
                     for &[r, g, b] in raw.as_chunks::<3>().0 {
                         rgba.extend_from_slice(&[r, g, b, 255]);
                     }
                     rgba
                 }
                 2 => {
-                    let mut rgba = Vec::with_capacity(pixel_count * 4);
+                    let mut rgba = Vec::with_capacity(rgba_len);
                     for &[y, a] in raw.as_chunks::<2>().0 {
                         rgba.extend_from_slice(&[y, y, y, a]);
                     }
                     rgba
                 }
                 1 => {
-                    let mut rgba = Vec::with_capacity(pixel_count * 4);
+                    let mut rgba = Vec::with_capacity(rgba_len);
                     for &y in &raw {
                         rgba.extend_from_slice(&[y, y, y, 255]);
                     }
@@ -426,6 +470,53 @@ mod tests {
             .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
         bytes
+    }
+
+    fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in kind.iter().chain(data) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        let crc = !crc;
+
+        let mut chunk = Vec::with_capacity(12 + data.len());
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(&kind);
+        chunk.extend_from_slice(data);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        chunk
+    }
+
+    fn single_frame_apng_bytes() -> Vec<u8> {
+        let png = static_png_bytes();
+        // Insert `acTL` (num_frames = 1, num_plays = 0) and `fcTL` right after PNG signature + IHDR (8 + 25 bytes).
+        let after_ihdr = 8 + 12 + 13;
+        let actl = png_chunk(*b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]);
+        #[rustfmt::skip]
+        let fctl = png_chunk(*b"fcTL", &[
+            0, 0, 0, 0, // sequence_number = 0
+            0, 0, 0, 1, // width = 1
+            0, 0, 0, 1, // height = 1
+            0, 0, 0, 0, // x_offset = 0
+            0, 0, 0, 0, // y_offset = 0
+            0, 100,     // delay_num = 100
+            3, 232,     // delay_den = 1000
+            0, 0,       // dispose_op = 0, blend_op = 0
+        ]);
+
+        let mut apng = Vec::with_capacity(png.len() + actl.len() + fctl.len());
+        apng.extend_from_slice(&png[..after_ihdr]);
+        apng.extend_from_slice(&actl);
+        apng.extend_from_slice(&fctl);
+        apng.extend_from_slice(&png[after_ihdr..]);
+        apng
     }
 
     fn static_gif_bytes() -> Vec<u8> {
@@ -608,6 +699,7 @@ mod tests {
     }
 
     #[test_case(static_png_bytes() ; "static_png")]
+    #[test_case(single_frame_apng_bytes() ; "single_frame_apng")]
     #[test_case(static_avif_bytes() ; "static_avif")]
     #[test_case(static_gif_bytes() ; "static_gif")]
     #[test_case(static_webp_bytes() ; "static_webp")]

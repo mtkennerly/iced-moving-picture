@@ -20,6 +20,7 @@
   * `Frames::seek` ignored playback speed for `Position::Time`, only affected one widget when sharing `Frames`, could miss redraws or timer resets, and wasn't preserved by `Frames::clone`.
   * Compiling with `--no-default-features` failed because `Frames::load_from_path` unconditionally depended on `async-fs`.
   * Enabling both `async-fs` and `tokio` left `async-fs` unused.
+  * `Frames::load_from_path` and `Frames::from_reader` decoded animations synchronously on the async executor thread.
 
 ## v0.3.1 (2026-11-15)
 
