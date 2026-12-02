@@ -1,15 +1,16 @@
 use std::path::PathBuf;
 
 use iced::{
-    widget::{button, column, container, pick_list, row, slider, text},
-    window, Element, Length, Size, Task,
+    alignment,
+    widget::{button, checkbox, column, container, pick_list, row, slider, text},
+    window, Element, Length, Rectangle, Size, Task,
 };
 use iced_moving_picture::widget::moving_picture;
 
 fn main() {
     iced::application(App::new, App::update, App::view)
         .window(window::Settings {
-            size: Size::new(500.0, 280.0),
+            size: Size::new(540.0, 320.0),
             ..Default::default()
         })
         .title(App::title)
@@ -63,6 +64,10 @@ enum Message {
     ToggledPause,
     ToggledLoop,
     SetSpeed(Speed),
+    SetExpand(bool),
+    SetCrop(bool),
+    SetScale(f32),
+    SetBorderRadius(f32),
     NewFrame(usize),
     LastFrame,
     Seeked(usize),
@@ -77,6 +82,10 @@ struct App {
     avif: Option<moving_picture::Frames>,
     paused: bool,
     looping: bool,
+    expand: bool,
+    cropped: bool,
+    scale: f32,
+    border_radius: f32,
     frame_index: usize,
     sample: Sample,
     speed: Speed,
@@ -92,6 +101,10 @@ impl Default for App {
             avif: None,
             paused: false,
             looping: true,
+            expand: false,
+            cropped: false,
+            scale: 1.0,
+            border_radius: 0.0,
             frame_index: 0,
             sample: Sample::Gif,
             speed: Speed(moving_picture::DEFAULT_SPEED),
@@ -111,6 +124,7 @@ impl App {
         (
             App::default(),
             Task::batch([
+                window::latest().and_then(window::gain_focus),
                 moving_picture::Frames::load_from_path(gif)
                     .map(|res| Message::Loaded(Sample::Gif, res)),
                 moving_picture::Frames::load_from_path(apng)
@@ -160,6 +174,18 @@ impl App {
             }
             Message::SetSpeed(speed) => {
                 self.speed = speed;
+            }
+            Message::SetExpand(expand) => {
+                self.expand = expand;
+            }
+            Message::SetCrop(cropped) => {
+                self.cropped = cropped;
+            }
+            Message::SetScale(scale) => {
+                self.scale = scale;
+            }
+            Message::SetBorderRadius(border_radius) => {
+                self.border_radius = border_radius;
             }
             Message::NewFrame(index) => {
                 self.frame_index = index;
@@ -216,12 +242,24 @@ impl App {
             let total = frames.len();
             let speed = f64::from(self.speed);
 
-            let image = moving_picture(frames)
+            let mut image = moving_picture(frames)
+                .expand(self.expand)
+                .scale(self.scale)
+                .border_radius(self.border_radius)
                 .paused(self.paused)
                 .looping(self.looping)
                 .speed(speed)
                 .on_new_frame(Message::NewFrame)
                 .on_last_frame(|| Message::LastFrame);
+
+            if self.cropped {
+                image = image.crop(Rectangle {
+                    x: 16,
+                    y: 16,
+                    width: 64,
+                    height: 64,
+                });
+            }
 
             column![
                 row![
@@ -249,8 +287,37 @@ impl App {
                         "Start loop"
                     }))
                     .on_press(Message::ToggledLoop),
+                    checkbox(self.expand)
+                        .label("Expand")
+                        .on_toggle(Message::SetExpand),
+                    checkbox(self.cropped)
+                        .label("Crop")
+                        .on_toggle(Message::SetCrop),
                 ]
-                .spacing(8),
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
+                row![
+                    row![
+                        text(format!("scale: {:.2}x", self.scale)),
+                        slider(0.25..=2.0, self.scale, Message::SetScale)
+                            .step(0.05_f32)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center)
+                    .width(Length::Fill),
+                    row![
+                        text(format!("radius: {:.0}", self.border_radius)),
+                        slider(0.0..=32.0, self.border_radius, Message::SetBorderRadius)
+                            .step(1.0_f32)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center)
+                    .width(Length::Fill),
+                ]
+                .spacing(16)
+                .align_y(alignment::Vertical::Center),
                 row![
                     text(format!("frame: {}/{}", self.frame_index + 1, total)),
                     text(format!(

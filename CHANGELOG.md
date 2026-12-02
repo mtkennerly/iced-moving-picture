@@ -11,6 +11,9 @@
   * `is_animated_path`, `is_animated_reader`, and `is_animated_bytes`
     to check whether an image is a supported animation.
   * `Frames::from_bytes` now accepts `impl AsRef<[u8]>` instead of only `Vec<u8>`.
+  * `MovingPicture::{crop, expand, scale}` for parity with `iced::widget::Image`.
+  * `MovingPicture::{width, height, border_radius}` now accept `impl Into<_>`,
+    and `on_new_frame`/`on_last_frame` now accept non-`'static` closures.
 * Fixed:
   * Frame redraw scheduling used the previous frame's delay instead of the new frame's delay.
   * Unpausing counted paused time as elapsed and skipped the current frame.

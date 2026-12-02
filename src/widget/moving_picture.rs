@@ -401,18 +401,21 @@ pub struct MovingPicture<'a, Message> {
     frames: &'a Frames,
     width: Length,
     height: Length,
+    crop: Option<Rectangle<u32>>,
+    border_radius: Radius,
     content_fit: ContentFit,
     filter_method: FilterMethod,
     rotation: Rotation,
-    border_radius: Radius,
     opacity: f32,
+    scale: f32,
+    expand: bool,
     paused: bool,
     looping: bool,
     speed: f64,
     #[ignored(Debug)]
-    on_new_frame: Option<Box<dyn Fn(usize) -> Message>>,
+    on_new_frame: Option<Box<dyn Fn(usize) -> Message + 'a>>,
     #[ignored(Debug)]
-    on_last_frame: Option<Box<dyn Fn() -> Message>>,
+    on_last_frame: Option<Box<dyn Fn() -> Message + 'a>>,
 }
 
 impl<'a, Message> MovingPicture<'a, Message> {
@@ -422,11 +425,14 @@ impl<'a, Message> MovingPicture<'a, Message> {
             frames,
             width: Length::Shrink,
             height: Length::Shrink,
+            crop: None,
+            border_radius: Radius::default(),
             content_fit: ContentFit::default(),
             filter_method: FilterMethod::default(),
             rotation: Rotation::default(),
-            border_radius: Radius::default(),
             opacity: 1.0,
+            scale: 1.0,
+            expand: false,
             paused: false,
             looping: true,
             speed: DEFAULT_SPEED,
@@ -436,14 +442,21 @@ impl<'a, Message> MovingPicture<'a, Message> {
     }
 
     /// Sets the width of the boundaries.
-    pub fn width(mut self, width: Length) -> Self {
-        self.width = width;
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.width = width.into();
         self
     }
 
     /// Sets the height of the boundaries.
-    pub fn height(mut self, height: Length) -> Self {
-        self.height = height;
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
+        self
+    }
+
+    /// Sets whether to fill as much available space as possible while keeping
+    /// aspect ratio and without allocating extra space on [`Length::Shrink`] axes.
+    pub fn expand(mut self, expand: bool) -> Self {
+        self.expand = expand;
         self
     }
 
@@ -468,8 +481,8 @@ impl<'a, Message> MovingPicture<'a, Message> {
     }
 
     /// Sets the [`Radius`] of the [`MovingPicture`].
-    pub fn border_radius(mut self, radius: Radius) -> Self {
-        self.border_radius = radius;
+    pub fn border_radius(mut self, radius: impl Into<Radius>) -> Self {
+        self.border_radius = radius.into();
         self
     }
 
@@ -479,6 +492,19 @@ impl<'a, Message> MovingPicture<'a, Message> {
     /// and `1.0` meaning completely opaque.
     pub fn opacity(mut self, opacity: impl Into<f32>) -> Self {
         self.opacity = opacity.into();
+        self
+    }
+
+    /// Sets the scale factor drawn from the center.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Crops the image to the given [`Rectangle`] region in absolute coordinates
+    /// before applying transformations or [`ContentFit`].
+    pub fn crop(mut self, region: Rectangle<u32>) -> Self {
+        self.crop = Some(region);
         self
     }
 
@@ -501,13 +527,13 @@ impl<'a, Message> MovingPicture<'a, Message> {
     }
 
     /// Sets message to emit when a new frame becomes visible.
-    pub fn on_new_frame(mut self, f: impl Fn(usize) -> Message + 'static) -> Self {
+    pub fn on_new_frame(mut self, f: impl Fn(usize) -> Message + 'a) -> Self {
         self.on_new_frame = Some(Box::new(f));
         self
     }
 
     /// Sets message to emit after playing the last frame.
-    pub fn on_last_frame(mut self, f: impl Fn() -> Message + 'static) -> Self {
+    pub fn on_last_frame(mut self, f: impl Fn() -> Message + 'a) -> Self {
         self.on_last_frame = Some(Box::new(f));
         self
     }
@@ -552,10 +578,10 @@ where
             &self.frames.first().handle,
             self.width,
             self.height,
-            None,
+            self.crop,
             self.content_fit,
             self.rotation,
-            false,
+            self.expand,
         )
     }
 
@@ -635,13 +661,13 @@ where
             renderer,
             layout,
             &self.frames.frames[state.index].handle,
-            None,
+            self.crop,
             self.border_radius,
             self.content_fit,
             self.filter_method,
             self.rotation,
             self.opacity,
-            1.0,
+            self.scale,
         );
     }
 }
