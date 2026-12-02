@@ -17,6 +17,7 @@
   * Non-positive, non-finite, or extremely small/large playback speeds could produce invalid frame delays or stall redraw scheduling.
   * Zero-delay frames (and GIF delays under 20ms) spun at maximum refresh rate instead of defaulting to 100ms.
   * Frame timing drifted over time and capped out at one frame per redraw at high playback speeds.
+  * `Frames::seek` ignored playback speed for `Position::Time`, only affected one widget when sharing `Frames`, could miss redraws or timer resets, and wasn't preserved by `Frames::clone`.
   * Compiling with `--no-default-features` failed because `Frames::load_from_path` unconditionally depended on `async-fs`.
   * Enabling both `async-fs` and `tokio` left `async-fs` unused.
 

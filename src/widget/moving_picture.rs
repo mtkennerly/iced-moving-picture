@@ -43,7 +43,7 @@ fn apply_speed(duration: Duration, speed: f64) -> Duration {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
     Frame(usize),
     Time(Duration),
@@ -72,12 +72,19 @@ impl std::convert::From<std::io::Error> for Error {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct SeekState {
+    generation: u64,
+    position: Option<Position>,
+    seen: bool,
+}
+
 /// The frames of a decoded image
 #[derive(ignorable::Debug)]
 pub struct Frames {
     #[ignored(Debug)]
-    frames: Vec<Frame>,
-    pending_seek: Mutex<Option<usize>>,
+    frames: Arc<[Frame]>,
+    seek: Mutex<SeekState>,
 }
 
 impl Frames {
@@ -115,11 +122,11 @@ impl Frames {
 
     /// Decode [`Frames`] from the supplied bytes
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> Result<Self, Error> {
-        let frames = crate::decode::frames(bytes.as_ref())?;
+        let frames = crate::decode::frames(bytes.as_ref())?.into();
 
         Ok(Frames {
             frames,
-            pending_seek: Mutex::new(None),
+            seek: Mutex::new(SeekState::default()),
         })
     }
 
@@ -158,23 +165,41 @@ impl Frames {
 
     /// Queue a seek to a specific position.
     pub fn seek(&self, position: Position) {
-        *self.pending_seek.lock().unwrap() = Some(self.frame_at_position(&position));
+        let mut seek = self.seek.lock().unwrap();
+        seek.generation = seek.generation.wrapping_add(1);
+        seek.position = Some(position);
+        seek.seen = false;
     }
 
-    fn take_seek(&self) -> Option<usize> {
-        self.pending_seek.lock().unwrap().take()
+    fn initial_seek_generation(&self) -> u64 {
+        let seek = self.seek.lock().unwrap();
+        if seek.seen {
+            seek.generation
+        } else {
+            0
+        }
     }
 
-    fn frame_at_position(&self, position: &Position) -> usize {
+    fn pending_seek(&self, last_generation: u64) -> Option<(u64, Position)> {
+        let mut seek = self.seek.lock().unwrap();
+        if seek.generation != last_generation {
+            seek.seen = true;
+            seek.position.map(|position| (seek.generation, position))
+        } else {
+            None
+        }
+    }
+
+    fn frame_at_position(&self, position: Position, speed: f64) -> usize {
         match position {
-            Position::Frame(n) => (*n).min(self.frames.len() - 1),
+            Position::Frame(n) => n.min(self.frames.len() - 1),
             Position::Time(t) => {
                 let mut acc = Duration::ZERO;
                 for (i, frame) in self.frames.iter().enumerate() {
-                    if *t < acc + frame.delay {
+                    acc = acc.saturating_add(apply_speed(frame.delay, speed));
+                    if t < acc {
                         return i;
                     }
-                    acc += frame.delay;
                 }
                 self.frames.len() - 1
             }
@@ -185,8 +210,8 @@ impl Frames {
 impl Clone for Frames {
     fn clone(&self) -> Self {
         Self {
-            frames: self.frames.clone(),
-            pending_seek: Mutex::new(None),
+            frames: Arc::clone(&self.frames),
+            seek: Mutex::new(*self.seek.lock().unwrap()),
         }
     }
 }
@@ -194,11 +219,20 @@ impl Clone for Frames {
 struct State {
     first_handle_id: iced_image::Id,
     index: usize,
-    current: Current,
+    started: Instant,
     paused_elapsed: Option<Duration>,
     ended: bool,
+    last_seek_generation: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SeekOutcome {
+    None,
+    SameFrame,
+    NewFrame(usize),
+}
+
+#[derive(Default)]
 struct AdvanceOutcome {
     new_frame: Option<usize>,
     last_frame_completed: bool,
@@ -206,13 +240,51 @@ struct AdvanceOutcome {
 }
 
 impl State {
+    fn new(frames: &Frames, paused: bool, now: Instant) -> Self {
+        Self {
+            first_handle_id: frames.first().handle.id(),
+            index: 0,
+            started: now,
+            paused_elapsed: paused.then_some(Duration::ZERO),
+            ended: false,
+            last_seek_generation: frames.initial_seek_generation(),
+        }
+    }
+
     fn sync_pause(&mut self, paused: bool, now: Instant) {
         if paused {
             if self.paused_elapsed.is_none() {
-                self.paused_elapsed = Some(now.duration_since(self.current.started));
+                self.paused_elapsed = Some(now.duration_since(self.started));
             }
         } else if let Some(elapsed) = self.paused_elapsed.take() {
-            self.current.started = now.checked_sub(elapsed).unwrap_or(now);
+            self.started = now.checked_sub(elapsed).unwrap_or(now);
+        }
+    }
+
+    fn apply_seek(
+        &mut self,
+        frames: &Frames,
+        speed: f64,
+        paused: bool,
+        now: Option<Instant>,
+    ) -> SeekOutcome {
+        let Some((generation, position)) = frames.pending_seek(self.last_seek_generation) else {
+            return SeekOutcome::None;
+        };
+        self.last_seek_generation = generation;
+
+        let index = frames.frame_at_position(position, speed);
+        let changed = self.index != index;
+
+        self.index = index;
+        self.started = now.unwrap_or_else(Instant::now);
+        self.ended = false;
+        self.paused_elapsed = paused.then_some(Duration::ZERO);
+
+        if changed {
+            SeekOutcome::NewFrame(index)
+        } else {
+            SeekOutcome::SameFrame
         }
     }
 
@@ -227,32 +299,27 @@ impl State {
 
         if self.ended {
             if !looping {
-                return AdvanceOutcome {
-                    new_frame: None,
-                    last_frame_completed: false,
-                    next_redraw_in: None,
-                };
+                return AdvanceOutcome::default();
             }
 
             self.ended = false;
             self.index = (self.index + 1) % frames.len();
-            self.current = Current::new(frames[self.index].clone(), now);
+            self.started = now;
 
             return AdvanceOutcome {
                 new_frame: Some(self.index),
-                last_frame_completed: false,
-                next_redraw_in: Some(apply_speed(self.current.frame.delay, speed)),
+                next_redraw_in: Some(apply_speed(frames[self.index].delay, speed)),
+                ..Default::default()
             };
         }
 
-        let mut remaining = now.duration_since(self.current.started);
-        let first_delay = apply_speed(self.current.frame.delay, speed);
+        let mut remaining = now.duration_since(self.started);
+        let first_delay = apply_speed(frames[self.index].delay, speed);
 
         if remaining < first_delay {
             return AdvanceOutcome {
-                new_frame: None,
-                last_frame_completed: false,
                 next_redraw_in: Some(first_delay - remaining),
+                ..Default::default()
             };
         }
 
@@ -287,7 +354,7 @@ impl State {
                 if !looping {
                     let changed = index != self.index;
                     self.index = index;
-                    self.current = Current::new(frames[index].clone(), now);
+                    self.started = now;
                     self.ended = true;
 
                     return AdvanceOutcome {
@@ -302,35 +369,17 @@ impl State {
             index = (index + 1) % frames.len();
         }
 
-        let started = now.checked_sub(remaining).unwrap_or(now);
+        self.index = index;
+        self.started = now.checked_sub(remaining).unwrap_or(now);
+
         let next_delay = apply_speed(frames[index].delay, speed);
         let wait = next_delay.saturating_sub(remaining);
-
-        self.index = index;
-        self.current = Current::new(frames[index].clone(), started);
 
         AdvanceOutcome {
             new_frame: Some(index),
             last_frame_completed: completed_last_frame,
             next_redraw_in: Some(wait),
         }
-    }
-}
-
-struct Current {
-    frame: Frame,
-    started: Instant,
-}
-
-impl Current {
-    fn new(frame: Frame, started: Instant) -> Self {
-        Self { frame, started }
-    }
-}
-
-impl From<Frame> for Current {
-    fn from(frame: Frame) -> Self {
-        Self::new(frame, Instant::now())
     }
 }
 
@@ -465,14 +514,7 @@ where
     }
 
     fn state(&self) -> tree::State {
-        let first = self.frames.first();
-        tree::State::new(State {
-            first_handle_id: first.handle.id(),
-            index: 0,
-            current: first.clone().into(),
-            paused_elapsed: self.paused.then_some(Duration::ZERO),
-            ended: false,
-        })
+        tree::State::new(State::new(self.frames, self.paused, Instant::now()))
     }
 
     fn diff(&self, tree: &mut Tree) {
@@ -480,13 +522,7 @@ where
         let first = self.frames.first();
 
         if state.first_handle_id != first.handle.id() {
-            *state = State {
-                first_handle_id: first.handle.id(),
-                index: 0,
-                current: first.clone().into(),
-                paused_elapsed: self.paused.then_some(Duration::ZERO),
-                ended: false,
-            };
+            *state = State::new(self.frames, self.paused, Instant::now());
         } else {
             state.sync_pause(self.paused, Instant::now());
         }
@@ -523,18 +559,22 @@ where
         _viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
+        let redraw_now = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => Some(*now),
+            _ => None,
+        };
 
-        if let Some(index) = self.frames.take_seek() {
-            if state.index != index {
-                state.index = index;
-                state.current = self.frames.frames[index].clone().into();
-                state.ended = false;
-                if self.paused {
-                    state.paused_elapsed = Some(Duration::ZERO);
+        match state.apply_seek(self.frames, self.speed, self.paused, redraw_now) {
+            SeekOutcome::None => {}
+            outcome => {
+                if let SeekOutcome::NewFrame(index) = outcome {
+                    if let Some(f) = &self.on_new_frame {
+                        shell.publish(f(index));
+                    }
                 }
 
-                if let Some(f) = &self.on_new_frame {
-                    shell.publish(f(index));
+                if redraw_now.is_none() {
+                    shell.request_redraw();
                 }
             }
         }
@@ -543,8 +583,8 @@ where
             return;
         }
 
-        if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let outcome = state.advance(&self.frames.frames, *now, self.speed, self.looping);
+        if let Some(now) = redraw_now {
+            let outcome = state.advance(&self.frames.frames, now, self.speed, self.looping);
 
             if let Some(index) = outcome.new_frame {
                 if let Some(f) = &self.on_new_frame {
@@ -582,7 +622,7 @@ where
         iced_widget::image::draw(
             renderer,
             layout,
-            &state.current.frame.handle,
+            &self.frames.frames[state.index].handle,
             None,
             self.border_radius,
             self.content_fit,
@@ -620,13 +660,21 @@ mod tests {
             .collect()
     }
 
+    fn test_frames_struct(delays_ms: &[u64]) -> Frames {
+        Frames {
+            frames: test_frames(delays_ms).into(),
+            seek: Mutex::new(SeekState::default()),
+        }
+    }
+
     fn test_state(frames: &[Frame], t0: Instant) -> State {
         State {
             first_handle_id: frames[0].handle.id(),
             index: 0,
-            current: Current::new(frames[0].clone(), t0),
+            started: t0,
             paused_elapsed: None,
             ended: false,
+            last_seek_generation: 0,
         }
     }
 
@@ -659,7 +707,7 @@ mod tests {
         state.sync_pause(false, t_resume);
 
         assert_eq!(
-            t_resume.duration_since(state.current.started),
+            t_resume.duration_since(state.started),
             Duration::from_millis(40)
         );
     }
@@ -678,7 +726,7 @@ mod tests {
         assert_eq!(outcome.new_frame, Some(1));
         assert!(!outcome.last_frame_completed);
         assert_eq!(outcome.next_redraw_in, Some(Duration::from_millis(7)));
-        assert_eq!(state.current.started, t0 + Duration::from_millis(20));
+        assert_eq!(state.started, t0 + Duration::from_millis(20));
     }
 
     #[test]
@@ -744,7 +792,7 @@ mod tests {
         assert_eq!(resumed.new_frame, Some(0));
         assert!(!resumed.last_frame_completed);
         assert_eq!(resumed.next_redraw_in, Some(Duration::from_millis(100)));
-        assert_eq!(state.current.started, t3);
+        assert_eq!(state.started, t3);
     }
 
     #[test]
@@ -758,5 +806,104 @@ mod tests {
         let wait = outcome.next_redraw_in.unwrap().min(MAX_REDRAW_WAIT);
 
         assert!(t1.checked_add(wait).is_some());
+    }
+
+    #[test_case(Position::Time(Duration::from_millis(0)), DEFAULT_SPEED => 0 ; "t0_1x")]
+    #[test_case(Position::Time(Duration::from_millis(100)), DEFAULT_SPEED => 1 ; "t100_1x")]
+    #[test_case(Position::Time(Duration::from_millis(100)), 2.0 => 2 ; "t100_2x")]
+    #[test_case(Position::Time(Duration::from_millis(150)), 2.0 => 3 ; "t150_2x")]
+    #[test_case(Position::Time(Duration::from_millis(400)), 0.5 => 2 ; "t400_half")]
+    #[test_case(Position::Time(Duration::from_secs(10)), DEFAULT_SPEED => 3 ; "past_end_clamped")]
+    #[test_case(Position::Frame(2), DEFAULT_SPEED => 2 ; "frame_in_range")]
+    #[test_case(Position::Frame(99), DEFAULT_SPEED => 3 ; "frame_clamped")]
+    fn seek_resolves_position_with_speed(position: Position, speed: f64) -> usize {
+        let frames = test_frames_struct(&[100, 100, 100, 100]);
+        frames.frame_at_position(position, speed)
+    }
+
+    #[test]
+    fn seek_reaches_multiple_widgets_sharing_frames() {
+        let frames = test_frames_struct(&[100, 100, 100, 100]);
+        let t0 = Instant::now();
+        let mut state_a = State::new(&frames, false, t0);
+        let mut state_b = State::new(&frames, false, t0);
+
+        frames.seek(Position::Frame(2));
+
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(
+            state_a.apply_seek(&frames, DEFAULT_SPEED, false, Some(t1)),
+            SeekOutcome::NewFrame(2)
+        );
+        assert_eq!(
+            state_b.apply_seek(&frames, DEFAULT_SPEED, false, Some(t1)),
+            SeekOutcome::NewFrame(2)
+        );
+        assert_eq!(state_a.index, 2);
+        assert_eq!(state_b.index, 2);
+
+        // Neither widget re-applies the same seek.
+        assert_eq!(
+            state_a.apply_seek(&frames, DEFAULT_SPEED, false, Some(t1)),
+            SeekOutcome::None
+        );
+        assert_eq!(
+            state_b.apply_seek(&frames, DEFAULT_SPEED, false, Some(t1)),
+            SeekOutcome::None
+        );
+    }
+
+    #[test]
+    fn seek_to_current_frame_resets_timer_and_ended() {
+        let frames = test_frames_struct(&[100, 100]);
+        let t0 = Instant::now();
+        let mut state = State::new(&frames, false, t0);
+
+        // Play to end without looping.
+        let t1 = t0 + Duration::from_millis(300);
+        state.advance(&frames.frames, t1, DEFAULT_SPEED, false);
+        assert_eq!(state.index, 1);
+        assert!(state.ended);
+
+        // Seek to the same last frame: clears `ended` and resets `started` without duplicate index change.
+        frames.seek(Position::Frame(1));
+        let t2 = t1 + Duration::from_millis(50);
+        assert_eq!(
+            state.apply_seek(&frames, DEFAULT_SPEED, false, Some(t2)),
+            SeekOutcome::SameFrame
+        );
+        assert_eq!(state.index, 1);
+        assert!(!state.ended);
+        assert_eq!(state.started, t2);
+    }
+
+    #[test]
+    fn seek_before_mount_applies_once_and_stale_seek_ignored_on_remount() {
+        let frames = test_frames_struct(&[100, 100, 100]);
+        frames.seek(Position::Frame(2));
+
+        // Cloning before mount preserves the pending seek.
+        let cloned = frames.clone();
+        let t0 = Instant::now();
+        let mut cloned_state = State::new(&cloned, false, t0);
+        assert_eq!(
+            cloned_state.apply_seek(&cloned, DEFAULT_SPEED, false, Some(t0)),
+            SeekOutcome::NewFrame(2)
+        );
+
+        // First mount sees the pre-mount seek.
+        let mut first_state = State::new(&frames, false, t0);
+        assert_eq!(
+            first_state.apply_seek(&frames, DEFAULT_SPEED, false, Some(t0)),
+            SeekOutcome::NewFrame(2)
+        );
+
+        // Later remount starts cleanly at frame 0 instead of replaying the stale seek.
+        let mut remounted_state = State::new(&frames, false, t0);
+        assert_eq!(
+            remounted_state.apply_seek(&frames, DEFAULT_SPEED, false, Some(t0)),
+            SeekOutcome::None
+        );
+        assert_eq!(remounted_state.index, 0);
     }
 }
