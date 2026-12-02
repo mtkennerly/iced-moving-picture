@@ -2,12 +2,17 @@
 
 * Changed:
   * Removed `Kind` and `Frames::kind()` in favor of automatic format detection.
+  * `Frames::from_bytes` now rejects static (single-frame) GIFs, matching the other formats.
 * Added:
   * Support for animated WebP.
   * Support for animated JPEG XL (behind the `jxl` feature).
   * Support for animated AVIF (behind the `avif` feature).
   * `is_animated_path`, `is_animated_reader`, and `is_animated_bytes`
     to check whether an image is a supported animation.
+* Fixed:
+  * Frame redraw scheduling used the previous frame's delay instead of the new frame's delay.
+  * Unpausing counted paused time as elapsed and skipped the current frame.
+  * Non-positive or non-finite playback speeds caused invalid frame delays.
 
 ## v0.3.1 (2026-11-15)
 

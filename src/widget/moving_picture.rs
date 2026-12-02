@@ -30,6 +30,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const DEFAULT_SPEED: f64 = 1.0;
 
 fn apply_speed(duration: Duration, speed: f64) -> Duration {
+    if !speed.is_finite() || speed <= 0.0 {
+        return duration;
+    }
+
     Duration::from_nanos((duration.as_nanos() as f64 / speed) as u64)
 }
 
@@ -233,9 +237,11 @@ impl Frames {
             }
         };
 
-        let Some(first) = frames.first().cloned() else {
-            return Err(decode_err(format, "Image contains no frames"));
-        };
+        if frames.len() < 2 {
+            return Err(decode_err(format, "Image is not animated"));
+        }
+
+        let first = frames[0].clone();
 
         Ok(Frames {
             first,
@@ -398,7 +404,7 @@ fn decode_avif(bytes: &[u8]) -> Result<Vec<Frame>, Error> {
         .next_frame()
         .map_err(|err| decode_err(Format::Avif, err))?
     {
-        let delay = Duration::from_secs_f64(frame.duration_sec.max(0.0));
+        let delay = Duration::try_from_secs_f64(frame.duration_sec).unwrap_or(Duration::ZERO);
         let mut rgba = frame
             .image
             .to_rgba8()
@@ -487,7 +493,8 @@ fn decode_jxl(bytes: Vec<u8>) -> Result<Vec<Frame>, Error> {
         let render = decoder
             .render_frame(idx)
             .map_err(|err| decode_err(Format::Jxl, err))?;
-        let delay = Duration::from_secs_f64(f64::from(render.duration()) * secs_per_tick);
+        let delay = Duration::try_from_secs_f64(f64::from(render.duration()) * secs_per_tick)
+            .unwrap_or(Duration::ZERO);
 
         let mut stream = render.stream();
         let width = stream.width();
@@ -504,6 +511,20 @@ fn decode_jxl(bytes: Vec<u8>) -> Result<Vec<Frame>, Error> {
                 let mut rgba = Vec::with_capacity(pixel_count * 4);
                 for &[r, g, b] in raw.as_chunks::<3>().0 {
                     rgba.extend_from_slice(&[r, g, b, 255]);
+                }
+                rgba
+            }
+            2 => {
+                let mut rgba = Vec::with_capacity(pixel_count * 4);
+                for &[y, a] in raw.as_chunks::<2>().0 {
+                    rgba.extend_from_slice(&[y, y, y, a]);
+                }
+                rgba
+            }
+            1 => {
+                let mut rgba = Vec::with_capacity(pixel_count * 4);
+                for &y in &raw {
+                    rgba.extend_from_slice(&[y, y, y, 255]);
                 }
                 rgba
             }
@@ -530,7 +551,20 @@ struct State {
     first_handle_id: iced_image::Id,
     index: usize,
     current: Current,
+    paused_elapsed: Option<Duration>,
     ended: bool,
+}
+
+impl State {
+    fn sync_pause(&mut self, paused: bool, now: Instant) {
+        if paused {
+            if self.paused_elapsed.is_none() {
+                self.paused_elapsed = Some(now.duration_since(self.current.started));
+            }
+        } else if let Some(elapsed) = self.paused_elapsed.take() {
+            self.current.started = now.checked_sub(elapsed).unwrap_or(now);
+        }
+    }
 }
 
 struct Current {
@@ -538,12 +572,15 @@ struct Current {
     started: Instant,
 }
 
+impl Current {
+    fn new(frame: Frame, started: Instant) -> Self {
+        Self { frame, started }
+    }
+}
+
 impl From<Frame> for Current {
     fn from(frame: Frame) -> Self {
-        Self {
-            started: Instant::now(),
-            frame,
-        }
+        Self::new(frame, Instant::now())
     }
 }
 
@@ -682,6 +719,7 @@ where
             first_handle_id: self.frames.first.handle.id(),
             index: 0,
             current: self.frames.first.clone().into(),
+            paused_elapsed: self.paused.then_some(Duration::ZERO),
             ended: false,
         })
     }
@@ -694,8 +732,11 @@ where
                 first_handle_id: self.frames.first.handle.id(),
                 index: 0,
                 current: self.frames.first.clone().into(),
+                paused_elapsed: self.paused.then_some(Duration::ZERO),
                 ended: false,
             };
+        } else {
+            state.sync_pause(self.paused, Instant::now());
         }
     }
 
@@ -736,6 +777,9 @@ where
                 state.index = index;
                 state.current = self.frames.frames[index].clone().into();
                 state.ended = false;
+                if self.paused {
+                    state.paused_elapsed = Some(Duration::ZERO);
+                }
 
                 if let Some(f) = &self.on_new_frame {
                     shell.publish(f(index));
@@ -751,7 +795,7 @@ where
             let elapsed = now.duration_since(state.current.started);
             let effective_delay = apply_speed(state.current.frame.delay, self.speed);
 
-            if elapsed > effective_delay {
+            if elapsed >= effective_delay {
                 let is_last_frame = state.index == self.frames.frames.len() - 1;
                 let already_ended = state.ended;
 
@@ -770,8 +814,7 @@ where
                 }
 
                 state.index = (state.index + 1) % self.frames.frames.len();
-
-                state.current = self.frames.frames[state.index].clone().into();
+                state.current = Current::new(self.frames.frames[state.index].clone(), *now);
 
                 if let Some(f) = &self.on_new_frame {
                     shell.publish(f(state.index));
@@ -783,11 +826,15 @@ where
                     }
                 }
 
-                shell.request_redraw_at(window::RedrawRequest::At(*now + effective_delay));
+                let next_delay = apply_speed(state.current.frame.delay, self.speed);
+                if let Some(at) = now.checked_add(next_delay) {
+                    shell.request_redraw_at(window::RedrawRequest::At(at));
+                }
             } else {
                 let remaining = effective_delay - elapsed;
-
-                shell.request_redraw_at(window::RedrawRequest::At(*now + remaining));
+                if let Some(at) = now.checked_add(remaining) {
+                    shell.request_redraw_at(window::RedrawRequest::At(at));
+                }
             }
         }
     }
@@ -1027,6 +1074,12 @@ mod tests {
     }
 
     #[test]
+    fn static_gif_returns_error() {
+        let err = Frames::from_bytes(static_gif_bytes()).unwrap_err();
+        assert!(matches!(err, Error::Image(_)));
+    }
+
+    #[test]
     fn static_png_returns_error() {
         let err = Frames::from_bytes(static_png_bytes()).unwrap_err();
         assert!(matches!(err, Error::Image(_)));
@@ -1082,5 +1135,45 @@ mod tests {
         assert!(!is_animated_bytes(&static_jxl_bytes()).unwrap());
         assert!(!is_animated_bytes(b"not an image").unwrap());
         assert!(!is_animated_bytes(b"").unwrap());
+    }
+
+    #[test]
+    fn apply_speed_handles_invalid_values() {
+        let delay = Duration::from_millis(100);
+        assert_eq!(apply_speed(delay, 2.0), Duration::from_millis(50));
+        assert_eq!(apply_speed(delay, 0.5), Duration::from_millis(200));
+        assert_eq!(apply_speed(delay, 0.0), delay);
+        assert_eq!(apply_speed(delay, -1.0), delay);
+        assert_eq!(apply_speed(delay, f64::NAN), delay);
+        assert_eq!(apply_speed(delay, f64::INFINITY), delay);
+    }
+
+    #[test]
+    fn pause_resume_preserves_elapsed_time() {
+        let frame = Frame {
+            delay: Duration::from_millis(100),
+            handle: Handle::from_rgba(1, 1, vec![0, 0, 0, 0]),
+        };
+        let t0 = Instant::now();
+        let mut state = State {
+            first_handle_id: frame.handle.id(),
+            index: 0,
+            current: Current::new(frame, t0),
+            paused_elapsed: None,
+            ended: false,
+        };
+
+        // Pause after 40ms, stay paused for 5s, then resume.
+        let t_pause = t0 + Duration::from_millis(40);
+        state.sync_pause(true, t_pause);
+        state.sync_pause(true, t_pause + Duration::from_secs(2));
+
+        let t_resume = t_pause + Duration::from_secs(5);
+        state.sync_pause(false, t_resume);
+
+        assert_eq!(
+            t_resume.duration_since(state.current.started),
+            Duration::from_millis(40)
+        );
     }
 }
