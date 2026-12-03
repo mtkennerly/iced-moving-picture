@@ -3,9 +3,14 @@ name = "iced_moving_picture"
 version = "0.3.1"
 edition = "2021"
 authors = ["mtkennerly <mtkennerly@gmail.com>", "tarkah <admin@tarkah.dev>"]
-description = "Animated image widgets for Iced"
+description = "Animated image widget for Iced (GIF, APNG, WebP, and more)"
 license = "MIT"
 repository = "https://github.com/mtkennerly/iced-moving-picture"
+keywords = ["iced", "animation", "gif", "apng", "webp"]
+categories = ["gui", "multimedia::images"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [workspace]
 members = [
@@ -34,7 +39,7 @@ iced_runtime = { version = "0.14", optional = true }
 iced_widget = { version = "0.14", features = ["image"] }
 ignorable = "0.1.4"
 image = { version = "0.25", default-features = false, features = ["gif", "png", "webp"] }
-infer = { version = "0.19", default-features = false }
+infer = { version = "0.22", default-features = false }
 jxl-oxide = { version = "0.12", optional = true, features = ["moxcms"] }
 thiserror = "2.0"
 tokio = { version = "1", optional = true, features = ["fs", "rt"] }
