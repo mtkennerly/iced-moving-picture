@@ -317,6 +317,11 @@ impl App {
                         frames.duration_at(self.frame_index, speed).as_secs_f64(),
                         frames.duration(speed).as_secs_f64()
                     )),
+                    text(format!(
+                        "size: {}x{}",
+                        frames.size().width,
+                        frames.size().height
+                    )),
                 ]
                 .spacing(8),
                 slider(0.0..=((total - 1) as f64), self.frame_index as f64, |v| {

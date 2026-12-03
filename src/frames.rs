@@ -1,6 +1,5 @@
-#[cfg(any(feature = "async-fs", feature = "tokio"))]
-use std::path::Path;
 use std::{
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -8,6 +7,7 @@ use std::{
 use iced_futures::futures::{AsyncRead, AsyncReadExt};
 #[cfg(any(feature = "async-fs", feature = "tokio"))]
 use iced_runtime::Task;
+use iced_widget::core::{image::Handle, Size};
 
 use crate::decode::Frame;
 
@@ -113,6 +113,18 @@ impl Frames {
         Task::perform(f, std::convert::identity)
     }
 
+    /// Load [`Frames`] from the supplied bytes asynchronously
+    #[cfg(any(feature = "async-fs", feature = "tokio"))]
+    pub fn load_from_bytes(bytes: impl Into<Vec<u8>>) -> Task<Result<Frames, Error>> {
+        Task::perform(decode_bytes_offload(bytes.into()), std::convert::identity)
+    }
+
+    /// Decode [`Frames`] from the supplied path
+    pub fn from_path(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes(bytes)
+    }
+
     /// Decode [`Frames`] from the supplied async reader
     pub async fn from_reader<R: AsyncRead>(reader: R) -> Result<Self, Error> {
         let mut reader = std::pin::pin!(reader);
@@ -152,6 +164,19 @@ impl Frames {
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.frames.len()
+    }
+
+    /// Returns the dimensions of the animation in pixels.
+    pub fn size(&self) -> Size<u32> {
+        match &self.frames[0].handle {
+            Handle::Rgba { width, height, .. } => Size::new(*width, *height),
+            _ => unreachable!("decoded frames always use RGBA handles"),
+        }
+    }
+
+    /// Returns the image [`Handle`] for the frame at `index`, if in bounds.
+    pub fn frame_handle(&self, index: usize) -> Option<&Handle> {
+        self.frames.get(index).map(|frame| &frame.handle)
     }
 
     /// Returns the total duration of a single loop through all frames.
@@ -227,7 +252,6 @@ impl Clone for Frames {
 
 #[cfg(test)]
 mod tests {
-    use iced_widget::core::image::Handle;
     use test_case::test_case;
 
     use super::*;
@@ -300,5 +324,19 @@ mod tests {
 
         let frames = block_on(Frames::from_reader(reader)).unwrap();
         assert!(frames.len() > 1);
+    }
+
+    #[test]
+    fn from_path_size_and_frame_handle() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("bouncing-beach-ball.webp");
+
+        let frames = Frames::from_path(path).unwrap();
+        assert_eq!(frames.len(), 20);
+        assert_eq!(frames.size(), Size::new(100, 100));
+        assert!(frames.frame_handle(0).is_some());
+        assert!(frames.frame_handle(19).is_some());
+        assert!(frames.frame_handle(20).is_none());
     }
 }

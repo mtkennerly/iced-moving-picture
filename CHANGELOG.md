@@ -15,6 +15,7 @@
   * `MovingPicture::{crop, expand, scale}` for parity with `iced::widget::Image`.
   * `MovingPicture::{width, height, border_radius}` now accept `impl Into<_>`,
     and `on_new_frame`/`on_last_frame` now accept non-`'static` closures.
+  * `Frames::{from_path, load_from_bytes, size, frame_handle}`.
 * Fixed:
   * Frame redraw scheduling used the previous frame's delay instead of the new frame's delay.
   * Unpausing counted paused time as elapsed and skipped the current frame.
