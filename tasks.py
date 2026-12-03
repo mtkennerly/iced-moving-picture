@@ -34,7 +34,7 @@ def version(ctx):
 
 
 @task
-def prerelease(ctx, new_version, update_lang=True):
+def prerelease(ctx, new_version):
     date = dt.datetime.now().strftime("%Y-%m-%d")
 
     replace_pattern_in_file(

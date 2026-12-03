@@ -1,4 +1,4 @@
-## Unreleased
+## v0.4.0 (2026-12-02)
 
 * Changed:
   * Removed `Kind` and `Frames::kind()` in favor of automatic format detection.

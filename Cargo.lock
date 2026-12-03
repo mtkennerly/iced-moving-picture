@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "iced_moving_picture"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "async-fs",
  "av1oxide",
