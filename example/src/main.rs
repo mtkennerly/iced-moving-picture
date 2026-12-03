@@ -5,7 +5,7 @@ use iced::{
     widget::{button, checkbox, column, container, pick_list, row, slider, text},
     window, Element, Length, Rectangle, Size, Task,
 };
-use iced_moving_picture::widget::moving_picture;
+use iced_moving_picture::{moving_picture, Error, Frames, Position, DEFAULT_SPEED};
 
 fn main() {
     iced::application(App::new, App::update, App::view)
@@ -57,10 +57,7 @@ impl std::fmt::Display for Sample {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Loaded(
-        Sample,
-        Result<moving_picture::Frames, moving_picture::Error>,
-    ),
+    Loaded(Sample, Result<Frames, Error>),
     ToggledPause,
     ToggledLoop,
     SetSpeed(Speed),
@@ -75,11 +72,11 @@ enum Message {
 }
 
 struct App {
-    gif: Option<moving_picture::Frames>,
-    apng: Option<moving_picture::Frames>,
-    webp: Option<moving_picture::Frames>,
-    jxl: Option<moving_picture::Frames>,
-    avif: Option<moving_picture::Frames>,
+    gif: Option<Frames>,
+    apng: Option<Frames>,
+    webp: Option<Frames>,
+    jxl: Option<Frames>,
+    avif: Option<Frames>,
     paused: bool,
     looping: bool,
     expand: bool,
@@ -107,7 +104,7 @@ impl Default for App {
             border_radius: 0.0,
             frame_index: 0,
             sample: Sample::Gif,
-            speed: Speed(moving_picture::DEFAULT_SPEED),
+            speed: Speed(DEFAULT_SPEED),
         }
     }
 }
@@ -125,16 +122,11 @@ impl App {
             App::default(),
             Task::batch([
                 window::latest().and_then(window::gain_focus),
-                moving_picture::Frames::load_from_path(gif)
-                    .map(|res| Message::Loaded(Sample::Gif, res)),
-                moving_picture::Frames::load_from_path(apng)
-                    .map(|res| Message::Loaded(Sample::Apng, res)),
-                moving_picture::Frames::load_from_path(webp)
-                    .map(|res| Message::Loaded(Sample::WebP, res)),
-                moving_picture::Frames::load_from_path(jxl)
-                    .map(|res| Message::Loaded(Sample::Jxl, res)),
-                moving_picture::Frames::load_from_path(avif)
-                    .map(|res| Message::Loaded(Sample::Avif, res)),
+                Frames::load_from_path(gif).map(|res| Message::Loaded(Sample::Gif, res)),
+                Frames::load_from_path(apng).map(|res| Message::Loaded(Sample::Apng, res)),
+                Frames::load_from_path(webp).map(|res| Message::Loaded(Sample::WebP, res)),
+                Frames::load_from_path(jxl).map(|res| Message::Loaded(Sample::Jxl, res)),
+                Frames::load_from_path(avif).map(|res| Message::Loaded(Sample::Avif, res)),
             ]),
         )
     }
@@ -205,7 +197,7 @@ impl App {
                 };
 
                 if let Some(frames) = frames {
-                    frames.seek(moving_picture::Position::Frame(index));
+                    frames.seek(Position::Frame(index));
                 }
             }
             Message::Sample(sample) => {
@@ -221,7 +213,7 @@ impl App {
                 };
 
                 if let Some(frames) = frames {
-                    frames.seek(moving_picture::Position::Frame(0));
+                    frames.seek(Position::Frame(0));
                 }
             }
         }
@@ -275,7 +267,7 @@ impl App {
                         Message::Sample
                     ),
                     pick_list(
-                        vec![Speed(0.5), Speed(moving_picture::DEFAULT_SPEED), Speed(2.0)],
+                        vec![Speed(0.5), Speed(DEFAULT_SPEED), Speed(2.0)],
                         Some(self.speed),
                         Message::SetSpeed
                     ),

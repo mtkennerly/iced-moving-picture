@@ -4,6 +4,7 @@
   * Removed `Kind` and `Frames::kind()` in favor of automatic format detection.
   * `Frames::from_bytes` now rejects static (single-frame) GIFs, matching the other formats.
   * `Frames::from_reader` now always takes a `futures::AsyncRead`, making the `tokio` feature additive.
+  * Flattened the public API to the crate root (made `widget` private and moved `Frames`, `Error`, `Position`, and `DEFAULT_SPEED` to the root).
 * Added:
   * Support for animated WebP.
   * Support for animated JPEG XL (behind the `jxl` feature).

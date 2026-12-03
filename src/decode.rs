@@ -6,7 +6,7 @@ use image::{
     AnimationDecoder,
 };
 
-use crate::widget::moving_picture::Error;
+use crate::Error;
 
 const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
 const MIN_GIF_DELAY: Duration = Duration::from_millis(20);
@@ -452,7 +452,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::widget::moving_picture::{Frames, DEFAULT_SPEED};
+    use crate::{Frames, DEFAULT_SPEED};
 
     fn asset_path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

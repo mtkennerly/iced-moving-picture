@@ -1,4 +1,7 @@
 mod decode;
-pub mod widget;
+mod frames;
+mod widget;
 
-pub use widget::{moving_picture, moving_picture::MovingPicture};
+pub use decode::{is_animated_bytes, is_animated_path, is_animated_reader};
+pub use frames::{Error, Frames, Position, DEFAULT_SPEED};
+pub use widget::{moving_picture, MovingPicture};
